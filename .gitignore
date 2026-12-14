@@ -1,0 +1,17 @@
+.venv/
+.idea/
+__pycache__/
+build/
+dist/
+data/
+*.exe
+*.zip
+*.sql
+*.xlsx
+*.csv
+!demo/01-词根词典.csv
+!demo/05-例外清单.csv
+!demo/09-字段标准.csv
+!demo/10-历史字段名索引.csv
+!demo/20-术语表.csv
+!demo/24-实体表.xlsx
