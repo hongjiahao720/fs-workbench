@@ -322,6 +322,46 @@ def unknown_frags(cn):
     return out
 
 
+# 金额词序：企业标准 Q/FVF 3051—2025 §4
+#   「业务场景 + [含税/未税] + [集团货币/业务货币] + 金额」
+# 中文写反（开票业务货币含税金额）时，把含税/未税提到币种前；含税在币种前实测用 tax。
+AMOUNT_TAX_FRAGS = ("含税", "未税", "不含税")
+AMOUNT_CURR_FRAGS = ("集团货币", "业务货币", "本位币", "本币", "人民币", "外币", "原币", "货币", "币种")
+
+
+def _curr_start(frags):
+    """币种短语的起始下标：「业务货币」在词典里是 业务+货币 两段，要整段算。"""
+    for j, (q, _t, _k) in enumerate(frags):
+        if q in AMOUNT_CURR_FRAGS:
+            if q == "货币" and j > 0 and frags[j - 1][0] in ("业务", "集团", "本位", "人民", "外币", "原币"):
+                return j - 1
+            return j
+    return -1
+
+
+def reorder_amount(frags, toks, notes):
+    """把含税/未税片段提到币种片段之前；含税移到币种前时取值 tax。"""
+    ti = [i for i, (p, t, k) in enumerate(frags) if p in AMOUNT_TAX_FRAGS]
+    cs = _curr_start(frags)
+    if not ti or cs < 0:
+        return frags, toks
+    for i in sorted(ti, reverse=True):
+        p, t, k = frags[i]
+        if p == "不含税":
+            t = "untaxed"
+        if i > cs:
+            frags.pop(i)
+            toks.pop(i)
+            c = _curr_start(frags)
+            frags.insert(c, (p, t, k))
+            toks.insert(c, "tax" if p == "含税" else t)
+            notes.append("金额词序：%s 提到币种之前（企业标准 Q/FVF 3051—2025）" % p)
+        elif p == "含税" and toks[i] != "tax":
+            toks[i] = "tax"
+            notes.append("含税在币种之前 → tax")
+    return frags, toks
+
+
 def generate(cn, ph=None):
     """返回 dict(name, notes, flags, trace)。
 
@@ -353,6 +393,8 @@ def generate(cn, ph=None):
     if not toks:
         return dict(name="", notes=notes, flags=flags + ["无可翻译中文"], trace=trace)
 
+    frags, toks = reorder_amount(frags, toks, notes)
+
     suf, tail = expected_suffix(cn)
     # 「箱数」被切成 箱(box)+数(num)，num 落在 qty 等价族里，于是 qty 被抑制成 klt_box_num。
     # 但 num 只是单字「数」的泛译，而 tail 是明确的复合数量词，tail 才是硬证据。
@@ -382,8 +424,8 @@ def generate(cn, ph=None):
         toks = d
 
     name = re.sub(r"_+", "_", "_".join(toks).lower()).strip("_")
-    if len(name) > 40:
-        flags.append("超40字符(%d)" % len(name))
+    if len(name) > 30:
+        flags.append("超30字符(%d)" % len(name))
     # E2 只管「实体型字段」：中文以 客户/供应商/物料 这类实体结尾、英文却没落到 name/desc/cd/no。
     # 但「是否集团客户」「是否主单」这类布尔字段，实体只是判断对象，落 flag 本身就完整 → 不报 E2。
     # 2026-12-02 修：之前「是否集团客户」被误报「中文缺名称/描述」，是漏了这条排除。

@@ -11,6 +11,7 @@ import re
 from types import SimpleNamespace
 
 import fs_check
+import fs_model_name as FMN
 import fs_namer
 import gen_sql_from_fs
 
@@ -92,6 +93,22 @@ def find_busy_files(paths):
         if err:
             busy.append((path, err))
     return busy
+
+
+def run_model_name(path, domain, suffix="_df", log=None, cn_override=None):
+    r = FMN.auto_name(path, domain, suffix or "_df", cn_override=cn_override)
+    if not r.get("ok"):
+        if log:
+            log("模型英文命名：跳过（%s）" % r.get("error", ""))
+        return dict(status="blocked", table="", cn=r.get("cn", ""), error=r.get("error", ""),
+                    old=r.get("table", ""), cleared=0)
+    res = FMN.apply_table(path, r["table"], r["cn"])
+    if log:
+        log("模型英文命名：%s → %s%s" % (r["table"], r["cn"],
+                                         "；清掉中台表名里误填的 %s" % res["old"] if res.get("cleared") else ""))
+    return dict(status="ok", table=r["table"], cn=r["cn"], old=res.get("old", ""),
+                cleared=res.get("cleared", 0), def_name=r.get("def_name", ""),
+                source=r.get("source", ""))
 
 
 def run_naming(path, log=None):

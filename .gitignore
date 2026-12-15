@@ -15,3 +15,5 @@ data/
 !demo/10-历史字段名索引.csv
 !demo/20-术语表.csv
 !demo/24-实体表.xlsx
+!demo/25-主题域.csv
+!demo/26-模型表名例外.csv

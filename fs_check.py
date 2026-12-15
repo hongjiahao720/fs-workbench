@@ -35,7 +35,7 @@ DT_VAR = "'${g_biz_date}'"
 DEFAULT_FS = r''                      # 留空 = 自动在 SEARCH_DIRS 里找 .xlsx
 DEFAULT_OUT = r''                     # 留空 = 只打印到 stdout
 
-DEFAULT_AUTHOR = os.environ.get('FS_AUTHOR', 'FS Workbench')
+DEFAULT_AUTHOR = os.environ.get('FS_AUTHOR', '洪佳豪')
 
 SEARCH_DIRS = [
     os.path.join(os.path.expanduser('~'), 'Desktop'),
@@ -298,6 +298,26 @@ def audit_fs_structure(ws, ws_name, sources, fields, ovw, threshold,
         issue(issues, LEVEL_WARN, '目标表 %s' % tgt,
               '目标表名不以 dwd_/dws_/ads_ 开头，库名参数会按层猜，可能写错库',
               '确认表名规范；若属 dwt_/dim_ 等其它层，用 --layer 显式指定')
+    elif not tgt.startswith('dim_'):
+        try:
+            import fs_model_name as _FMN
+            _codes = {d['code'].lower() for d in _FMN.load_domains()}
+        except Exception:
+            _codes = {'sal', 'prd', 'pur', 'fac', 'qty', 'fin', 'inv', 'hrm', 'gen', 'stat'}
+        _seg = tgt.lower().split('_')
+        if len(_seg) < 4 or _seg[1] not in _codes or not re.search(r'_(df|di|wi|wf|mi|mf|rt)$', tgt.lower()):
+            issue(issues, LEVEL_WARN, '目标表 %s' % tgt,
+                  '不符合 07 表命名规范：应为 层_主题域_定义表名_增全量标识（如 dwd_inv_hu_pack_journal_df），'
+                  '当前不含主题域简称或增全量标识（可能带业务系统名）',
+                  '在「模型英文命名」里选主题域、增全量后重新生成')
+
+    # ---- 中台表名：填的是正式表名（dwd_/dws_/ads_/dim_ 开头）说明填错了列
+    for sc in sources or []:
+        zh = (sc.get('zh_name') or '').strip()
+        if re.match(r'^(dwd|dws|ads|dim)_[a-z0-9_]+$', zh, re.I):
+            issue(issues, LEVEL_WARN, '第%s行 %s（别名 %s）' % (sc.get('row'), sc.get('en_name'), sc.get('alias')),
+                  '「中台表名」填的是正式表名 %s；这列应填 ods_ 物理表名，正式表名只填在『模型逻辑概述』的「英文表名」' % zh,
+                  '删除或改成对应的 ods_ 表名；正式表名用「模型英文命名」生成')
 
     # ---- 字段清单
     # 报错文案要报 FS 里真实存在的列名：模板各版本叫「英文名称」/「字段标准」，报错说错列名会让人找不到地方改

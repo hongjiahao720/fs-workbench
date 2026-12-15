@@ -11,13 +11,14 @@ from PySide6.QtCore import Qt, QThread, Signal, QSize, QItemSelectionModel
 from PySide6.QtGui import QShortcut
 
 import fspaths
+import fs_model_name as FMN
 import fs_workbench as WB
 from fs_ui import (BLUE, GREEN, INK, MUTED, ORANGE, PURPLE, RED, STYLE,
                    Results, SqlPage, box, button, icon, label)
 
 APP_NAME = "FS加工处理工具"
-STEPS = ("字段命名", "结构体检", "膨胀检查 SQL", "Hive SQL")
-ACTIONS = ("naming", "structure", "expansion", "hive")
+STEPS = ("模型英文命名", "字段命名", "结构体检", "膨胀检查 SQL", "Hive SQL")
+ACTIONS = ("model", "naming", "structure", "expansion", "hive")
 STATUS = {
     "waiting": ("等待处理", MUTED), "running": ("处理中", BLUE),
     "ok": ("已完成", GREEN), "warn": ("需关注", ORANGE),
@@ -83,17 +84,37 @@ class Batch(QThread):
 
     def process(self, path):
         action = self.action
+        model = action in ("full", "model")
         naming = action in ("full", "naming")
         # 新一轮开始就撤下旧体检和 SQL，失败或停止时也不能显示旧结果。
-        state = dict(status="running", step=0 if naming else 1, structure=None,
+        state = dict(status="running", step=0 if model else 1, structure=None,
                      hive=None, error="", expansion=False)
+        if model:
+            state["model"] = None
         if naming:
             state["naming"] = None
         self.changed.emit(path, state)
+        if model:
+            domain = self.settings.get("domain") or ""
+            if domain:
+                res = WB.run_model_name(path, domain, self.settings.get("suffix") or "_df",
+                                        log=self.log.emit,
+                                        cn_override=(self.settings.get("model_cn") or {}).get(path))
+                ok = res.get("status") == "ok"
+                self.changed.emit(path, dict(
+                    model=res, step=0 if (not ok and action == "model") else 1,
+                    status="blocked" if (not ok and action == "model") else "running",
+                    error="" if ok else res.get("error", "")))
+                if not ok and action == "model":
+                    return
+            elif action == "model":
+                self.changed.emit(path, dict(model=dict(status="blocked", error="没选主题域"),
+                                             status="blocked", step=0, error="没选主题域"))
+                return
         if naming:
             result = WB.run_naming(path, log=self.log.emit)
             status = "warn" if result["todo"] else "ok"
-            self.changed.emit(path, dict(naming=result, step=1,
+            self.changed.emit(path, dict(naming=result, step=2,
                                          status=status if action == "naming" else "running"))
             if action == "naming":
                 return
@@ -103,13 +124,13 @@ class Batch(QThread):
         expansion = action in ("full", "expansion")
         st = WB.run_structure(path, self.settings, write_sheet=self.settings["write_sheet"],
                               include_check_sql=expansion, log=self.log.emit,
-                              on_expansion=lambda: self.changed.emit(path, dict(step=2)))
+                              on_expansion=lambda: self.changed.emit(path, dict(step=3)))
         if not st["passed"]:
-            self.changed.emit(path, dict(structure=st, status="blocked", step=1))
+            self.changed.emit(path, dict(structure=st, status="blocked", step=2))
             return
         hive = action in ("full", "hive")
         status = "warn" if expansion and not st["check_sql"] else "ok"
-        self.changed.emit(path, dict(structure=st, step=3, expansion=expansion,
+        self.changed.emit(path, dict(structure=st, step=4, expansion=expansion,
                                      status="running" if hive else status))
         if hive:
             if self.isInterruptionRequested():
@@ -118,7 +139,7 @@ class Batch(QThread):
             result = WB.run_hive_sql(path, self.settings, log=self.log.emit)
             status = {"sql": status, "draft": "warn", "blocked": "blocked"}.get(
                 result["status"], "error")
-            self.changed.emit(path, dict(hive=result, status=status, step=3,
+            self.changed.emit(path, dict(hive=result, status=status, step=4,
                                          error=result.get("msg", "") if status == "error" else ""))
 
 
@@ -135,7 +156,8 @@ class ToolApp(W.QMainWindow):
         self.files = {}
         self.batch = None
         self.settings = dict(threshold=60, dt="", quick=False, write_sheet=False,
-                             catalog="hive_catalog_hms", layer="")
+                             catalog="hive_catalog_hms", layer="",
+                             domain="", suffix="_df")
         self.home = fspaths.ensure()
         root = W.QWidget()
         self.setCentralWidget(root)
@@ -221,6 +243,30 @@ class ToolApp(W.QMainWindow):
         self.run_btn.setObjectName("primary")
         row.addWidget(self.run_btn)
 
+        mrow = box(None)
+        main.addLayout(mrow)
+        mrow.addWidget(label("中文表名", 14, INK, True))
+        self.model_cn_edit = W.QLineEdit()
+        self.model_cn_edit.setPlaceholderText("默认取 FS 中文表名，可改")
+        self.model_cn_edit.setMinimumWidth(220)
+        self.model_cn_edit.textEdited.connect(self.on_model_cn_edited)
+        mrow.addWidget(self.model_cn_edit)
+        mrow.addWidget(label("主题域", 14, INK, True))
+        self.domain_box = W.QComboBox()
+        self.domain_box.setMinimumWidth(170)
+        self.domain_box.addItem("（未选主题域）", "")
+        for d in FMN.load_domains():
+            self.domain_box.addItem("%s（%s）" % (d["cn"], d["code"].lower()), d["cn"])
+        mrow.addWidget(self.domain_box)
+        mrow.addWidget(label("增全量", 14, INK, True))
+        self.suffix_box = W.QComboBox()
+        for name, code in FMN.SUFFIXES[:2]:
+            self.suffix_box.addItem("%s %s" % (name, code), code)
+        mrow.addWidget(self.suffix_box)
+        self.model_btn = button(" 生成正式表名", self.gen_model_name, "play")
+        mrow.addWidget(self.model_btn)
+        mrow.addStretch()
+
         self.stack = W.QStackedWidget()
         main.addWidget(self.stack, 1)
         welcome = W.QFrame()
@@ -252,7 +298,7 @@ class ToolApp(W.QMainWindow):
         flow = box(None, margins=(6, 3, 6, 3))
         body.addLayout(flow)
         self.steps = []
-        for i, name in enumerate(("字段命名", "结构体检", "膨胀检查", "Hive SQL")):
+        for i, name in enumerate(("模型英文命名", "字段命名", "结构体检", "膨胀检查", "Hive SQL")):
             if i:
                 line = W.QFrame()
                 line.setFixedHeight(2)
@@ -299,8 +345,8 @@ class ToolApp(W.QMainWindow):
                               ("缺词根", PURPLE, "#f3eeff")], [88, 64, 0, 0, 0])
         self.tabs.addTab(self.issues, "体检结果")
         self.tabs.addTab(self.names, "字段命名")
-        self.check_sql = SqlPage(STEPS[2], self.feedback)
-        self.hive_sql = SqlPage(STEPS[3], self.feedback)
+        self.check_sql = SqlPage(STEPS[3], self.feedback)
+        self.hive_sql = SqlPage(STEPS[4], self.feedback)
         for page in (self.check_sql, self.hive_sql):
             self.tabs.addTab(page, page.title)
         row = box(None)
@@ -509,6 +555,36 @@ class ToolApp(W.QMainWindow):
         self.title.setToolTip(self.path or "")
         self.badge.setVisible(bool(self.path))
         self.display(reset=True)
+        if not self.batch:
+            self.load_model_cn()
+
+    def default_model_cn(self, path):
+        data = self.files.get(path)
+        if data is None:
+            return ""
+        if "model_cn_default" not in data:
+            try:
+                data["model_cn_default"] = FMN.read_info(path)["cn"]
+            except Exception:
+                data["model_cn_default"] = ""
+        return data["model_cn_default"]
+
+    def load_model_cn(self):
+        path = self.path
+        if not path:
+            self.model_cn_edit.setText("")
+            return
+        data = self.files.get(path, {})
+        val = data.get("model_cn")
+        if val is None:
+            val = self.default_model_cn(path)
+        self.model_cn_edit.blockSignals(True)
+        self.model_cn_edit.setText(val)
+        self.model_cn_edit.blockSignals(False)
+
+    def on_model_cn_edited(self, text):
+        if self.path and self.path in self.files:
+            self.files[self.path]["model_cn"] = text
 
     def display(self, reset=False):
         data = self.files.get(self.path, {})
@@ -522,7 +598,8 @@ class ToolApp(W.QMainWindow):
         self.badge.setText(caption)
         self.badge.setToolTip(data.get("error", ""))
         self.badge.setStyleSheet(f"color:{color};background:#15{color[1:]};padding:4px 9px;border-radius:6px;")
-        done = [bool(naming), st.get("passed") or data.get("step") == 2,
+        done = [bool(data.get("model")), bool(naming),
+                st.get("passed") or data.get("step") == 2,
                 bool(st.get("check_sql")), hive.get("status") == "sql"]
         for i, marker in enumerate(self.steps):
             symbol, bg, fg = str(i + 1), "#e8eef6", MUTED
@@ -530,7 +607,7 @@ class ToolApp(W.QMainWindow):
                 symbol, bg, fg = "✓", GREEN, "white"
             if data.get("step") == i and status in ("running", "blocked", "error"):
                 symbol, bg, fg = ("…", BLUE, "white") if status == "running" else ("!", RED, "white")
-            if (i == 3 and hive.get("status") == "draft") or (i == 2 and data.get("expansion") and not done[i]):
+            if (i == 4 and hive.get("status") == "draft") or (i == 3 and data.get("expansion") and not done[i]):
                 symbol, bg, fg = "!", ORANGE, "white"
             marker.setText(symbol)
             marker.setStyleSheet(f"background:{bg};color:{fg};font-weight:bold;border-radius:12px;")
@@ -586,6 +663,64 @@ class ToolApp(W.QMainWindow):
         else:
             self.start("full")
 
+    def gen_model_name(self):
+        paths = self.selected()
+        if self.batch or not paths:
+            return
+        domain = self.domain_box.currentData() or ""
+        suffix = self.suffix_box.currentData() or "_df"
+        if not domain:
+            W.QMessageBox.information(self, "先选主题域", "请在「主题域」下拉里选择一个主题域。")
+            return
+        busy = WB.find_busy_files(paths)
+        if busy:
+            self.feedback(f"已阻止整批加工，{len(busy)} 份文件被占用或无法访问")
+            W.QMessageBox.warning(self, "文件被占用", "请先保存并关闭以下 FS，再执行整批加工。\n" +
+                                  "\n".join(p for p, _ in busy))
+            return
+        previews, fails = [], []
+        for p in paths:
+            cn = self.files[p].get("model_cn")
+            if cn is None:
+                cn = self.default_model_cn(p)
+            r = FMN.auto_name(p, domain, suffix, reload=True, cn_override=cn)
+            if r.get("ok"):
+                previews.append((p, cn, r))
+            else:
+                fails.append((p, r.get("error", "生成失败")))
+        if not previews:
+            W.QMessageBox.warning(self, "无法生成正式表名",
+                                  "\n".join("%s：%s" % (os.path.basename(p), e) for p, e in fails))
+            return
+        lines = []
+        for p, cn, r in previews:
+            lines.append("%s\n  中文：%s → %s\n  英文：%s → %s" % (
+                os.path.basename(p), r.get("old_cn") or "(空)", cn,
+                r.get("old") or "(空)", r["table"]))
+        if fails:
+            lines.append("")
+            lines.append("以下文件跳过：")
+            for p, e in fails:
+                lines.append("%s：%s" % (os.path.basename(p), e))
+        lines.append("")
+        lines.append("确认写入「模型逻辑概述-英文表名」与「中文表名」？（中台表名里误填的旧正式表名会清空）")
+        ans = W.QMessageBox.question(self, "确认生成正式表名", "\n".join(lines))
+        if ans != W.QMessageBox.Yes:
+            return
+        ok = 0
+        for p, cn, r in previews:
+            try:
+                res = WB.run_model_name(p, domain, suffix, log=self.feedback, cn_override=cn)
+                if res.get("status") == "ok":
+                    ok += 1
+                    self.files[p]["model"] = res
+                    self.files[p]["model_cn"] = cn
+                    self.files[p]["step"] = 0
+            except SystemExit as exc:
+                self.feedback("%s：%s" % (os.path.basename(p), exc))
+        self.feedback(f"模型英文命名：写入 {ok} 份" + (f"，跳过 {len(fails)} 份" if fails else ""))
+        self.selection()
+
     def start(self, action):
         paths = self.selected()
         if self.batch or not paths:
@@ -597,13 +732,21 @@ class ToolApp(W.QMainWindow):
                                   "\n".join(p for p, _ in busy))
             return
         self.tabs.setCurrentIndex({"naming": 1, "expansion": 2, "hive": 3}.get(action, 0))
-        self.batch = Batch(paths, action, self.settings.copy())
+        settings = self.settings.copy()
+        settings["domain"] = self.domain_box.currentData() or ""
+        settings["suffix"] = self.suffix_box.currentData() or "_df"
+        settings["model_cn"] = {}
+        for p in paths:
+            cn = self.files[p].get("model_cn")
+            settings["model_cn"][p] = self.default_model_cn(p) if cn is None else cn
+        self.batch = Batch(paths, action, settings)
         self.batch.log.connect(self.feedback)
         self.batch.changed.connect(self.change)
         self.batch.finished.connect(self.finish)
         self.run_btn.setText("停止")
         self.run_btn.setIcon(icon("info", "white"))
-        for w in [self.add, self.folder, self.single, self.clear, self.config, self.search, *self.links]:
+        for w in [self.add, self.folder, self.single, self.clear, self.config, self.search,
+                  self.model_cn_edit, self.model_btn, self.domain_box, self.suffix_box, *self.links]:
             w.setEnabled(False)
         self.batch.start()
 
@@ -621,7 +764,8 @@ class ToolApp(W.QMainWindow):
     def finish(self):
         batch = self.batch
         self.batch = None
-        for w in [self.add, self.folder, self.config, self.search, *self.links]:
+        for w in [self.add, self.folder, self.config, self.search,
+                  self.model_cn_edit, self.model_btn, self.domain_box, self.suffix_box, *self.links]:
             w.setEnabled(True)
         self.run_btn.setIcon(icon("play", "white"))
         self.selection()
