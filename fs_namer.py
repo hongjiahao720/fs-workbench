@@ -647,7 +647,11 @@ def run(path, mode="new"):
         print("读回你补的词根：%d 条" % len(roots))
     print("备份：已关闭（直接改原文件，不留副本）")
     return dict(path=path, n=len(rows), todo=len(todo),
-                filled=filled, roots=len(missing_roots), out_path=out_path)
+                filled=filled, roots=len(missing_roots), out_path=out_path,
+                details=[("已生成" if r["name"] else
+                          "缺词根" if any(k.startswith("ROOT:") for _, _, k in r["blk"])
+                          else "待确认", r["no"], r["cn"], r["name"],
+                          r["source"] if r["name"] else r["qtext"]) for r in rows])
 
 
 def main():

@@ -104,7 +104,7 @@ def run_naming(path, log=None):
 
 
 def run_structure(path, settings, write_sheet=False, log=None,
-                  include_check_sql=True):
+                  include_check_sql=True, on_expansion=None):
     """执行结构体检；通过时同时在内存中生成膨胀检查 SQL。"""
     fs = fs_check.load_fs(
         path,
@@ -121,6 +121,8 @@ def run_structure(path, settings, write_sheet=False, log=None,
             _ok, sheet_msg = fs_check.write_issue_sheet(path, fs)
         sql, notes = "", []
         if fs["passed"] and include_check_sql:
+            if on_expansion:
+                on_expansion()
             sql, notes = fs_check.build_check_sql(fs, fs["cfg"])
         if log:
             counts = {}
@@ -137,6 +139,7 @@ def run_structure(path, settings, write_sheet=False, log=None,
             "status": "ok" if fs["passed"] else "blocked",
             "passed": bool(fs["passed"]),
             "score": fs["score"],
+            "field_count": len(fs["fields"]),
             "threshold": fs["threshold"],
             "sheet": fs.get("ws_name", ""),
             "issues": issues,

@@ -1,56 +1,28 @@
-# -*- coding: utf-8 -*-
-"""FS加工处理工具：字段命名、结构体检、膨胀检查和 Hive SQL 生成。"""
+"""FS 加工处理工具。"""
 import datetime
 import os
-import queue
 import re
 import sys
-import threading
 import traceback
 import zipfile
 
-HERE = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
-        else os.path.dirname(os.path.abspath(__file__)))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
-
-if sys.platform == "win32":
-    try:
-        import ctypes
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
-
-try:
-    from tkinterdnd2 import DND_FILES, TkinterDnD
-    DND_OK = True
-except Exception:
-    DND_OK = False
+from PySide6 import QtWidgets as W
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QItemSelectionModel
+from PySide6.QtGui import QShortcut
 
 import fspaths
 import fs_workbench as WB
-
+from fs_ui import (BLUE, GREEN, INK, MUTED, ORANGE, PURPLE, RED, STYLE,
+                   Results, SqlPage, box, button, icon, label)
 
 APP_NAME = "FS加工处理工具"
-FONT = ("Microsoft YaHei UI", 10)
-FONT_B = ("Microsoft YaHei UI", 10, "bold")
-FONT_T = ("Microsoft YaHei UI", 15, "bold")
-MONO = ("Consolas", 10)
-STATUS_LABEL = {
-    "waiting": "等待处理",
-    "running": "处理中",
-    "ok": "完成",
-    "warn": "有警告",
-    "blocked": "被阻断",
-    "error": "失败",
+STEPS = ("字段命名", "结构体检", "膨胀检查 SQL", "Hive SQL")
+ACTIONS = ("naming", "structure", "expansion", "hive")
+STATUS = {
+    "waiting": ("等待处理", MUTED), "running": ("处理中", BLUE),
+    "ok": ("已完成", GREEN), "warn": ("需关注", ORANGE),
+    "blocked": ("未通过", RED), "error": ("失败", RED), "stopped": ("已停止", MUTED),
 }
-
 
 def activate_sheet(path, sheet_name):
     """打开 Excel 时定位到指定 sheet，不重写工作簿数据。"""
@@ -85,672 +57,594 @@ def activate_sheet(path, sheet_name):
         return False
 
 
-class ToolApp:
+
+class Batch(QThread):
+    log = Signal(str)
+    changed = Signal(str, dict)
+
+    def __init__(self, paths, action, settings):
+        super().__init__()
+        self.paths = paths
+        self.action = action
+        self.settings = settings
+        self.done = 0
+
+    def run(self):
+        for i, path in enumerate(self.paths, 1):
+            if self.isInterruptionRequested():
+                break
+            self.log.emit(f"[{i}/{len(self.paths)}] {os.path.basename(path)}")
+            try:
+                self.process(path)
+            except (SystemExit, Exception) as exc:
+                self.changed.emit(path, dict(status="error", error=str(exc), hive=None))
+                self.log.emit(traceback.format_exc())
+            self.done += 1
+
+    def process(self, path):
+        action = self.action
+        naming = action in ("full", "naming")
+        # 新一轮开始就撤下旧体检和 SQL，失败或停止时也不能显示旧结果。
+        state = dict(status="running", step=0 if naming else 1, structure=None,
+                     hive=None, error="", expansion=False)
+        if naming:
+            state["naming"] = None
+        self.changed.emit(path, state)
+        if naming:
+            result = WB.run_naming(path, log=self.log.emit)
+            status = "warn" if result["todo"] else "ok"
+            self.changed.emit(path, dict(naming=result, step=1,
+                                         status=status if action == "naming" else "running"))
+            if action == "naming":
+                return
+        if self.isInterruptionRequested():
+            self.changed.emit(path, dict(status="stopped"))
+            return
+        expansion = action in ("full", "expansion")
+        st = WB.run_structure(path, self.settings, write_sheet=self.settings["write_sheet"],
+                              include_check_sql=expansion, log=self.log.emit,
+                              on_expansion=lambda: self.changed.emit(path, dict(step=2)))
+        if not st["passed"]:
+            self.changed.emit(path, dict(structure=st, status="blocked", step=1))
+            return
+        hive = action in ("full", "hive")
+        status = "warn" if expansion and not st["check_sql"] else "ok"
+        self.changed.emit(path, dict(structure=st, step=3, expansion=expansion,
+                                     status="running" if hive else status))
+        if hive:
+            if self.isInterruptionRequested():
+                self.changed.emit(path, dict(status="stopped"))
+                return
+            result = WB.run_hive_sql(path, self.settings, log=self.log.emit)
+            status = {"sql": status, "draft": "warn", "blocked": "blocked"}.get(
+                result["status"], "error")
+            self.changed.emit(path, dict(hive=result, status=status, step=3,
+                                         error=result.get("msg", "") if status == "error" else ""))
+
+
+class ToolApp(W.QMainWindow):
     def __init__(self):
-        self.root = TkinterDnD.Tk() if DND_OK else tk.Tk()
-        self.root.title(APP_NAME)
-        self.root.geometry("1380x820")
-        self.root.minsize(1080, 680)
-        self.root.configure(bg="#f3f5f8")
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-
-        self.q = queue.Queue()
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(icon("layers", BLUE))
+        self.setStyleSheet(STYLE)
+        available = self.screen().availableGeometry()
+        self.resize(min(1350, available.width() - 35), min(830, available.height() - 65))
+        self.setMinimumSize(980, 610)
+        self.setAcceptDrops(True)
         self.files = {}
-        self.sql_store = {}
-        self.busy = False
-        self.cancel_event = threading.Event()
-        self.buttons = []
+        self.batch = None
+        self.settings = dict(threshold=60, dt="", quick=False, write_sheet=False,
+                             catalog="hive_catalog_hms", layer="")
+        self.home = fspaths.ensure()
+        root = W.QWidget()
+        self.setCentralWidget(root)
+        outer = box(root, True, gap=0)
 
-        self.threshold_var = tk.StringVar(value="60")
-        self.dt_var = tk.StringVar(value="")
-        self.quick_var = tk.BooleanVar(value=False)
-        self.sheet_var = tk.BooleanVar(value=False)
-        self.status_var = tk.StringVar(value="请拖入 FS 或点击“添加 FS”")
-        self.score_var = tk.StringVar(value="尚未体检")
-        self.file_title_var = tk.StringVar(value="未选择 FS")
+        top = W.QFrame()
+        top.setObjectName("top")
+        header = box(top, margins=(20, 7, 18, 7))
+        logo = label("")
+        logo.setPixmap(icon("layers", BLUE).pixmap(28, 28))
+        header.addWidget(logo)
+        header.addWidget(label("FS 加工处理工具", 18, INK, True))
+        header.addWidget(label("v0.2.0", 13, MUTED))
+        header.addStretch()
+        self.library = label("", 13)
+        header.addWidget(self.library)
+        self.config = button(" 设置", self.configure, "gear", True)
+        header.addWidget(self.config)
+        self.check_library()
+        outer.addWidget(top)
 
-        self._style()
-        self._build()
-        self._bind_dnd()
-        self.root.after(80, self._drain)
+        split = W.QSplitter()
+        split.setHandleWidth(1)
+        split.setChildrenCollapsible(False)
+        outer.addWidget(split, 1)
+        side = W.QFrame()
+        side.setObjectName("sidebar")
+        side.setMinimumWidth(220)
+        side.setMaximumWidth(520)
+        split.addWidget(side)
+        left = box(side, True, (14, 13, 14, 14))
+        row = box(None, gap=5)
+        left.addLayout(row)
+        row.addWidget(label("文件列表", 16, INK, True))
+        self.count = label("0", 13, BLUE, True)
+        self.count.setStyleSheet("background:#deebff;color:#2359bd;border-radius:6px;padding:2px 7px;")
+        row.addWidget(self.count)
+        row.addStretch()
+        self.add = button("", self.pick_files, "add", True)
+        self.folder = button("", self.pick_folder, "folder", True)
+        for btn, tip in ((self.add, "添加 FS 文件"), (self.folder, "添加文件夹（仅当前层）")):
+            btn.setToolTip(tip)
+            btn.setAccessibleName(tip)
+            row.addWidget(btn)
+        self.search = W.QLineEdit()
+        self.search.addAction(icon("search", MUTED), W.QLineEdit.LeadingPosition)
+        self.search.setPlaceholderText("搜索文件")
+        self.search.setClearButtonEnabled(True)
+        left.addWidget(self.search)
+        self.list = W.QListWidget()
+        self.list.setAcceptDrops(False)
+        self.list.setSelectionMode(W.QAbstractItemView.ExtendedSelection)
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self.menu)
+        self.list.itemSelectionChanged.connect(self.selection)
+        self.search.textChanged.connect(self.filter_files)
+        QShortcut("Delete", self.list, context=Qt.WidgetShortcut, activated=self.remove_selected)
+        left.addWidget(self.list, 1)
+        self.clear = button(" 清空列表", self.clear_all, "trash")
+        left.addWidget(self.clear)
 
-        argv = WB.expand_paths(sys.argv[1:])
-        if argv:
-            self.root.after(250, lambda: self.add_paths(argv))
+        pane = W.QWidget()
+        split.addWidget(pane)
+        split.setSizes([294, 1056])
+        split.setStretchFactor(1, 1)
+        main = box(pane, True, (22, 14, 22, 13), 12)
+        row = box(None)
+        main.addLayout(row)
+        self.title = label("", 20, INK, True)
+        self.title.setSizePolicy(W.QSizePolicy.Preferred, W.QSizePolicy.Fixed)
+        self.title.setMinimumWidth(0)
+        row.addWidget(self.title)
+        self.badge = label("")
+        row.addWidget(self.badge)
+        row.addStretch()
+        self.single = button("单步执行  ")
+        menu = W.QMenu(self.single)
+        for key, text in zip(ACTIONS, STEPS):
+            menu.addAction(text, lambda checked=False, k=key: self.start(k))
+        self.single.setMenu(menu)
+        row.addWidget(self.single)
+        self.run_btn = button(" 一键加工", self.run_or_stop, "play", color="white")
+        self.run_btn.setObjectName("primary")
+        row.addWidget(self.run_btn)
 
-    # ------------------------------------------------------------------ UI
-    def _style(self):
-        style = ttk.Style()
-        try:
-            style.theme_use("clam")
-        except Exception:
-            pass
-        style.configure("Treeview", rowheight=27, font=FONT)
-        style.configure("Treeview.Heading", font=FONT_B)
-        style.configure("Primary.TButton", font=FONT_B, padding=(14, 7))
-        style.configure("Step.TButton", font=FONT, padding=(10, 6))
-        style.configure("TLabelframe.Label", font=FONT_B)
+        self.stack = W.QStackedWidget()
+        main.addWidget(self.stack, 1)
+        welcome = W.QFrame()
+        welcome.setStyleSheet("QFrame#drop {background:#f7faff;border:2px dashed #c0d5fa;border-radius:14px;}")
+        welcome.setObjectName("drop")
+        self.stack.addWidget(welcome)
+        intro = box(welcome, True, gap=15)
+        intro.addStretch()
+        illustration = label("")
+        illustration.setPixmap(icon("layers", BLUE).pixmap(58, 58))
+        intro.addWidget(illustration, 0, Qt.AlignCenter)
+        self.prompt = label("将 FS 文件或文件夹拖到这里", 21, INK, True)
+        intro.addWidget(self.prompt, 0, Qt.AlignCenter)
+        intro.addWidget(label("支持多份 .xlsx 文件，文件夹仅处理当前层", 14, MUTED), 0, Qt.AlignCenter)
+        options = box(None)
+        intro.addLayout(options)
+        options.addStretch()
+        choose = button(" 添加 FS", self.pick_files, "add", color="white")
+        choose.setObjectName("primary")
+        options.addWidget(choose)
+        options.addWidget(button(" 添加文件夹", self.pick_folder, "folder"))
+        options.addStretch()
+        intro.addWidget(label("字段命名会写回原文件，请先关闭 Excel 或 WPS", 13, MUTED), 0, Qt.AlignCenter)
+        intro.addStretch()
 
-    def _build(self):
-        head = tk.Frame(self.root, bg="#f3f5f8")
-        head.pack(fill="x", padx=16, pady=(12, 5))
-        tk.Label(head, text=APP_NAME, font=FONT_T, bg="#f3f5f8",
-                 fg="#1f2d3d").pack(side="left")
-        tk.Label(head, text="命名 · 结构体检 · 膨胀检查 · Hive SQL",
-                 font=FONT, bg="#f3f5f8", fg="#718096").pack(side="left", padx=14)
-        tk.Label(head, text="词库：" + fspaths.ensure(), font=("Microsoft YaHei UI", 8),
-                 bg="#f3f5f8", fg="#8a96a5").pack(side="right")
+        work = W.QWidget()
+        self.stack.addWidget(work)
+        body = box(work, True, gap=12)
+        flow = box(None, margins=(6, 3, 6, 3))
+        body.addLayout(flow)
+        self.steps = []
+        for i, name in enumerate(("字段命名", "结构体检", "膨胀检查", "Hive SQL")):
+            if i:
+                line = W.QFrame()
+                line.setFixedHeight(2)
+                line.setStyleSheet("background:#dce4ef;")
+                flow.addWidget(line, 1)
+            marker = label("")
+            marker.setFixedSize(25, 25)
+            marker.setAlignment(Qt.AlignCenter)
+            flow.addWidget(marker)
+            flow.addWidget(label(name, 14, INK, True))
+            self.steps.append(marker)
+        cards = box(None, gap=13)
+        body.addLayout(cards)
+        self.numbers = []
+        for name, symbol, color, bg in (
+            ("体检扣分", "score", RED, "#fff1f3"), ("字段总数", "layers", BLUE, "#edf5ff"),
+            ("待确认", "info", ORANGE, "#fff7e9"), ("缺词根", "book", PURPLE, "#f4efff")):
+            card = W.QFrame()
+            card.setObjectName("card")
+            card.setStyleSheet(f"QFrame#card {{background:{bg};border-radius:10px;}}")
+            cards.addWidget(card, 1)
+            line = box(card, margins=(14, 9, 10, 9), gap=12)
+            pic = label("")
+            pic.setPixmap(icon(symbol, color).pixmap(28, 28))
+            line.addWidget(pic)
+            group = box(None, True, gap=0)
+            line.addLayout(group, 1)
+            group.addWidget(label(name, 13, INK, True))
+            number = label("—", 25, INK, True)
+            group.addWidget(number)
+            self.numbers.append(number)
+        self.numbers[0].setToolTip("扣分越低越好。出现阻断项或扣分达到阈值时，体检不通过。")
+        self.numbers[2].setToolTip("待确认的字段数，包含缺词根的字段")
+        self.numbers[3].setToolTip("去重后的缺失词根数")
 
-        toolbar = tk.Frame(self.root, bg="#f3f5f8")
-        toolbar.pack(fill="x", padx=16, pady=(2, 5))
-        self._button(toolbar, "添加 FS", self.pick_files, primary=False)
-        self._button(toolbar, "添加文件夹", self.pick_folder, primary=False)
-        tk.Frame(toolbar, width=14, bg="#f3f5f8").pack(side="left")
-        self._button(toolbar, "一键加工（默认）", lambda: self.start("full"), primary=True)
-        self._button(toolbar, "字段命名", lambda: self.start("naming"))
-        self._button(toolbar, "结构体检", lambda: self.start("structure"))
-        self._button(toolbar, "膨胀检查 SQL", lambda: self.start("expansion"))
-        self._button(toolbar, "Hive SQL", lambda: self.start("hive"))
-        self.stop_btn = self._button(toolbar, "停止", self.cancel, primary=False)
-        self.buttons.remove(self.stop_btn)
+        self.tabs = W.QTabWidget()
+        body.addWidget(self.tabs, 1)
+        all_rows = ("全部", BLUE, "#edf5ff")
+        self.issues = Results(("级别", "位置", "问题", "修改建议"),
+                              [all_rows, ("阻断", RED, "#fff0f1"), ("严重", "#c15816", "#fff2e8"),
+                               ("警告", "#926200", "#fff8df")], [85, 175, 0, 0])
+        self.names = Results(("状态", "序号", "字段名称", "英文名称", "命名依据 / 待确认原因"),
+                             [all_rows, ("已生成", GREEN, "#e6f8ef"), ("待确认", ORANGE, "#fff5e3"),
+                              ("缺词根", PURPLE, "#f3eeff")], [88, 64, 0, 0, 0])
+        self.tabs.addTab(self.issues, "体检结果")
+        self.tabs.addTab(self.names, "字段命名")
+        self.check_sql = SqlPage(STEPS[2], self.feedback)
+        self.hive_sql = SqlPage(STEPS[3], self.feedback)
+        for page in (self.check_sql, self.hive_sql):
+            self.tabs.addTab(page, page.title)
+        row = box(None)
+        body.addLayout(row)
+        self.links = []
+        for text, sheet, key in (("打开 FS", "", "open"), ("待确认", "★待确认", "info"),
+                                 ("缺词根", "缺词根", "book"), ("存在问题", "存在问题", "warn")):
+            btn = button(" " + text, lambda _, n=sheet: self.open_sheet(n), key)
+            row.addWidget(btn)
+            self.links.append(btn)
+        row.addStretch()
 
-        cfg = tk.Frame(self.root, bg="#f3f5f8")
-        cfg.pack(fill="x", padx=16, pady=(0, 8))
-        tk.Label(cfg, text="体检阈值", font=FONT, bg="#f3f5f8").pack(side="left")
-        tk.Spinbox(cfg, from_=0, to=999999, width=7, textvariable=self.threshold_var,
-                   font=FONT).pack(side="left", padx=(5, 12))
-        tk.Label(cfg, text="分区日期", font=FONT, bg="#f3f5f8").pack(side="left")
-        tk.Entry(cfg, width=13, textvariable=self.dt_var, font=FONT).pack(
-            side="left", padx=(5, 4))
-        tk.Label(cfg, text="留空=昨天", font=("Microsoft YaHei UI", 8),
-                 bg="#f3f5f8", fg="#8a96a5").pack(side="left", padx=(0, 12))
-        tk.Checkbutton(cfg, text="快速模式：仅查右表键重复", variable=self.quick_var,
-                       font=FONT, bg="#f3f5f8", activebackground="#f3f5f8").pack(
-            side="left", padx=(0, 4))
-        tk.Label(cfg, text="不勾选=完整 fanout/match_rate",
-                 font=("Microsoft YaHei UI", 8), bg="#f3f5f8",
-                 fg="#8a96a5").pack(side="left", padx=(0, 12))
-        tk.Checkbutton(cfg, text="把问题写回“存在问题”sheet（可选）",
-                       variable=self.sheet_var, font=FONT, bg="#f3f5f8",
-                       activebackground="#f3f5f8").pack(side="left")
+        self.log = W.QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(2000)
+        self.log.setMaximumHeight(104)
+        self.log.hide()
+        outer.addWidget(self.log)
+        bottom = W.QFrame()
+        bottom.setObjectName("bottom")
+        bar = box(bottom, margins=(17, 1, 17, 1))
+        self.status = label("就绪", 13, MUTED)
+        self.status.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
+        bar.addWidget(self.status, 1)
+        self.log_btn = button("运行日志  ∧", self.toggle_log, flat=True)
+        bar.addWidget(self.log_btn)
+        outer.addWidget(bottom)
+        self.selection()
 
-        tk.Label(self.root, textvariable=self.status_var, font=FONT, bg="#f3f5f8",
-                 fg="#2f5597", anchor="w").pack(fill="x", padx=16, pady=(0, 6))
+    def toggle_log(self):
+        self.log.setMaximumHeight(70 if self.height() < 710 else 104)
+        self.log.setVisible(not self.log.isVisible())
+        self.log_btn.setText("运行日志  ∨" if self.log.isVisible() else "运行日志  ∧")
 
-        paned = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
-        paned.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+    def feedback(self, text):
+        self.status.setText(text)
+        self.status.setToolTip(text)
+        self.log.appendPlainText(text)
 
-        left = ttk.Labelframe(paned, text="FS 文件", padding=6)
-        middle = ttk.Labelframe(paned, text="处理结果", padding=6)
-        right = ttk.Labelframe(paned, text="SQL 代码（双击文件可切回结果）", padding=6)
-        paned.add(left, weight=2)
-        paned.add(middle, weight=3)
-        paned.add(right, weight=5)
+    def check_library(self):
+        missing = [n for n in fspaths.SEEDS if not os.path.isfile(os.path.join(self.home, n))]
+        self.library.setText("●  词库缺文件" if missing else "●  词库已加载")
+        self.library.setStyleSheet(f"color:{RED if missing else GREEN};font-size:13px;")
+        self.library.setToolTip("\n".join([self.home] + missing))
 
-        filebar = tk.Frame(left, bg="#f3f5f8")
-        filebar.pack(fill="x", pady=(0, 5))
-        self._small_button(filebar, "全部清空", self.clear_files)
-        tk.Label(filebar, text="右键文件可从列表移除", font=("Microsoft YaHei UI", 8),
-                 bg="#f3f5f8", fg="#8a96a5").pack(side="left", padx=5)
-
-        self.file_tree = ttk.Treeview(
-            left, columns=("name", "status"), show="headings", selectmode="extended")
-        self.file_tree.heading("name", text="文件")
-        self.file_tree.heading("status", text="状态")
-        self.file_tree.column("name", width=260, minwidth=180)
-        self.file_tree.column("status", width=90, stretch=False)
-        fscroll = ttk.Scrollbar(left, command=self.file_tree.yview)
-        self.file_tree.configure(yscrollcommand=fscroll.set)
-        self.file_tree.pack(side="left", fill="both", expand=True)
-        fscroll.pack(side="right", fill="y")
-        self.file_tree.bind("<<TreeviewSelect>>", self._on_file_select)
-        self.file_tree.bind("<Double-1>", lambda _e: self._show_sql_for_active())
-        self.file_tree.bind("<Button-3>", self._file_context_menu)
-        self.file_tree.tag_configure("ok", foreground="#18794e")
-        self.file_tree.tag_configure("warn", foreground="#9a6700")
-        self.file_tree.tag_configure("blocked", foreground="#c0392b")
-        self.file_tree.tag_configure("error", foreground="#c0392b")
-        self.file_menu = tk.Menu(self.root, tearoff=0)
-        self.file_menu.add_command(label="从列表移除", command=self.remove_selected_files)
-        self.file_menu.add_separator()
-        self.file_menu.add_command(label="全部清空", command=self.clear_files)
-
-        info = tk.Frame(middle, bg="white")
-        info.pack(fill="x", pady=(0, 6))
-        tk.Label(info, textvariable=self.file_title_var, font=FONT_B, bg="white",
-                 fg="#1f2d3d", anchor="w").pack(fill="x", padx=8, pady=(7, 2))
-        tk.Label(info, textvariable=self.score_var, font=FONT, bg="white",
-                 fg="#52606d", anchor="w").pack(fill="x", padx=8, pady=(0, 7))
-
-        quick = tk.Frame(middle, bg="#f3f5f8")
-        quick.pack(fill="x", pady=(0, 5))
-        self._small_button(quick, "打开 FS", self.open_fs)
-        self._small_button(quick, "打开 ★待确认", lambda: self.open_sheet("★待确认"))
-        self._small_button(quick, "打开 缺词根", lambda: self.open_sheet("缺词根"))
-        self._small_button(quick, "打开 存在问题", lambda: self.open_sheet("存在问题"))
-
-        self.issue_tree = ttk.Treeview(
-            middle, columns=("level", "where", "what", "fix"), show="headings")
-        for key, title, width in (
-                ("level", "级别", 75), ("where", "位置", 130),
-                ("what", "问题", 250), ("fix", "修改建议", 320)):
-            self.issue_tree.heading(key, text=title)
-            self.issue_tree.column(key, width=width, minwidth=60)
-        iscroll = ttk.Scrollbar(middle, command=self.issue_tree.yview)
-        self.issue_tree.configure(yscrollcommand=iscroll.set)
-        self.issue_tree.pack(side="left", fill="both", expand=True)
-        iscroll.pack(side="right", fill="y")
-        self.issue_tree.tag_configure("阻断", foreground="#c0392b")
-        self.issue_tree.tag_configure("严重", foreground="#9a6700")
-        self.issue_tree.tag_configure("警告", foreground="#2463a9")
-
-        sqlbar = tk.Frame(right, bg="white")
-        sqlbar.pack(fill="x", pady=(0, 5))
-        self._small_button(sqlbar, "复制当前 SQL", self.copy_sql)
-        self._small_button(sqlbar, "导出当前 SQL", self.export_sql)
-        self.sql_hint = tk.Label(
-            sqlbar, text="SQL 只保存在软件中，点击“导出”才写入文件",
-            font=("Microsoft YaHei UI", 8), bg="white", fg="#8a96a5")
-        self.sql_hint.pack(side="left", padx=8)
-
-        self.sql_nb = ttk.Notebook(right)
-        self.sql_nb.pack(fill="both", expand=True)
-
-        bottom = ttk.Labelframe(self.root, text="运行日志", padding=4)
-        bottom.pack(fill="x", padx=16, pady=(0, 10))
-        self.log = tk.Text(bottom, height=6, font=("Consolas", 9), bg="#111827",
-                           fg="#d1d5db", relief="flat", wrap="word")
-        lscroll = ttk.Scrollbar(bottom, command=self.log.yview)
-        self.log.configure(yscrollcommand=lscroll.set)
-        self.log.pack(side="left", fill="x", expand=True)
-        lscroll.pack(side="right", fill="y")
-        self.log.configure(state="disabled")
-
-    def _button(self, parent, text, command, primary=False):
-        btn = ttk.Button(parent, text=text, command=command,
-                         style="Primary.TButton" if primary else "Step.TButton")
-        btn.pack(side="left", padx=(0, 6))
-        self.buttons.append(btn)
-        return btn
-
-    def _small_button(self, parent, text, command):
-        btn = ttk.Button(parent, text=text, command=command)
-        btn.pack(side="left", padx=(0, 5))
-        self.buttons.append(btn)
-        return btn
-
-    def _bind_dnd(self):
-        if not DND_OK:
-            return
-        try:
-            self.file_tree.drop_target_register(DND_FILES)
-            self.file_tree.dnd_bind("<<Drop>>", self._on_drop)
-        except Exception:
-            pass
-
-    # --------------------------------------------------------------- files
-    def add_paths(self, paths):
-        files = WB.expand_paths(paths)
-        if not files:
-            self.log_line("没有找到可处理的 .xlsx 文件")
-            return
-        for path in files:
-            if path in self.files:
+    def configure(self):
+        dlg = W.QDialog(self)
+        dlg.setWindowTitle("加工设置")
+        dlg.setMinimumWidth(430)
+        form = W.QFormLayout(dlg)
+        form.setSpacing(15)
+        threshold = W.QSpinBox()
+        threshold.setRange(0, 999999)
+        threshold.setValue(self.settings["threshold"])
+        form.addRow("体检阈值", threshold)
+        form.addRow(label("扣分越低越好。达到阈值或存在阻断项时不生成 SQL。", 12, MUTED))
+        date = W.QLineEdit(self.settings["dt"])
+        date.setPlaceholderText("YYYY-MM-DD，留空使用昨天")
+        form.addRow("分区日期", date)
+        quick = W.QCheckBox("快速模式（仅检查右表键重复）")
+        quick.setChecked(self.settings["quick"])
+        form.addRow(quick)
+        form.addRow(label("关闭快速模式将检查完整 fanout / match_rate", 12, MUTED))
+        write = W.QCheckBox("将问题写回「存在问题」工作表")
+        write.setChecked(self.settings["write_sheet"])
+        form.addRow(write)
+        path = label(self.home, 13, MUTED)
+        path.setWordWrap(True)
+        path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        form.addRow("当前词库", path)
+        form.addRow(button(" 打开词库目录", lambda: os.startfile(self.home), "folder"))
+        form.addRow(label("每份 FS 加工前会重新加载词库。设置仅本次运行有效。", 12, MUTED))
+        row = box(None)
+        row.addStretch()
+        row.addWidget(button("取消", dlg.reject))
+        save = button("确定", dlg.accept)
+        save.setObjectName("primary")
+        row.addWidget(save)
+        form.addRow(row)
+        while dlg.exec():
+            dt = date.text().strip()
+            try:
+                if dt:
+                    datetime.date.fromisoformat(dt)
+            except ValueError:
+                W.QMessageBox.warning(self, "日期无效", "请填写有效的分区日期，如 2026-12-01")
                 continue
-            self.files[path] = {
-                "path": path,
-                "name": os.path.basename(path),
-                "status": "waiting",
-                "naming": None,
-                "structure": None,
-                "hive": None,
-            }
-            self.sql_store[path] = {}
-            self.file_tree.insert("", "end", iid=path,
-                                  values=(os.path.basename(path), "等待处理"))
-        first = next(iter(self.files), None)
-        if first and not self.file_tree.selection():
-            self.file_tree.selection_set(first)
-            self.file_tree.focus(first)
-            self._on_file_select()
-        self.status_var.set("已加入 %d 份 FS；默认会一键处理全部文件" % len(self.files))
+            self.settings.update(threshold=threshold.value(), dt=dt,
+                                 quick=quick.isChecked(), write_sheet=write.isChecked())
+            self.check_library()
+            break
+
+    def dragEnterEvent(self, event):
+        if not self.batch and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        if not self.batch:
+            self.add_paths([u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()])
+            event.acceptProposedAction()
 
     def pick_files(self):
-        paths = filedialog.askopenfilenames(
-            title="选择 FS 文件",
-            filetypes=[("Excel 工作簿", "*.xlsx"), ("全部文件", "*.*")])
+        paths, _ = W.QFileDialog.getOpenFileNames(self, "添加 FS", "", "Excel 文件 (*.xlsx)")
         if paths:
             self.add_paths(paths)
 
     def pick_folder(self):
-        path = filedialog.askdirectory(title="选择包含 FS 的文件夹")
-        if path:
-            self.add_paths([path])
+        folder = W.QFileDialog.getExistingDirectory(self, "添加文件夹")
+        if folder:
+            self.add_paths([folder])
 
-    def _on_drop(self, event):
-        self.add_paths(self.root.tk.splitlist(event.data))
-
-    def _selected(self):
-        selected = list(self.file_tree.selection())
-        if selected:
-            return selected
-        return list(self.files)
-
-    def _selected_exact(self):
-        return list(self.file_tree.selection())
-
-    def _active(self):
-        selected = list(self.file_tree.selection())
-        return selected[0] if selected else (next(iter(self.files), None))
-
-    def _file_context_menu(self, event):
-        row = self.file_tree.identify_row(event.y)
-        if not row:
-            return
-        if row not in self.file_tree.selection():
-            self.file_tree.selection_set(row)
-            self.file_tree.focus(row)
-            self._on_file_select()
-        try:
-            self.file_menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            self.file_menu.grab_release()
-
-    def remove_selected_files(self):
-        paths = self._selected_exact()
+    def add_paths(self, paths):
+        paths = WB.expand_paths(paths)
         if not paths:
-            messagebox.showinfo("没有选择", "请先选择要移除的 FS")
+            self.feedback("没有找到可处理的 .xlsx 文件")
             return
-        if self.busy:
-            messagebox.showinfo("正在处理", "当前批次结束后才能移除文件")
-            return
-        names = "\n".join(os.path.basename(p) for p in paths[:12])
-        extra = "\n…" if len(paths) > 12 else ""
-        if not messagebox.askyesno(
-                "从列表移除",
-                "只从工具列表移除，不会删除磁盘文件：\n\n" + names + extra):
-            return
-        self._remove_paths(paths)
-        self.status_var.set("已从列表移除 %d 份 FS" % len(paths))
-
-    def clear_files(self):
-        if self.busy:
-            messagebox.showinfo("正在处理", "当前批次结束后才能清空列表")
-            return
-        paths = list(self.files)
-        if not paths:
-            return
-        if not messagebox.askyesno(
-                "全部清空",
-                "清空工具列表中的 %d 份 FS？\n不会删除磁盘上的 FS 文件。" % len(paths)):
-            return
-        self._remove_paths(paths)
-        self.status_var.set("已清空 FS 列表")
-
-    def _remove_paths(self, paths):
+        self.search.clear()
+        self.list.blockSignals(True)
+        self.list.clearSelection()
         for path in paths:
-            if self.file_tree.exists(path):
-                self.file_tree.delete(path)
-            self.files.pop(path, None)
-            self.sql_store.pop(path, None)
-        remaining = next(iter(self.files), None)
-        if remaining:
-            self.file_tree.selection_set(remaining)
-            self.file_tree.focus(remaining)
-            self._on_file_select()
-        else:
-            self.file_title_var.set("未选择 FS")
-            self.score_var.set("尚未体检")
-            self._show_issues([])
-            for tab in self.sql_nb.tabs():
-                self.sql_nb.forget(tab)
+            if path not in self.files:
+                item = W.QListWidgetItem(self.list)
+                item.setData(Qt.UserRole, path)
+                item.setSizeHint(QSize(0, 44))
+                line = W.QWidget()
+                layout = box(line, margins=(8, 0, 9, 0), gap=8)
+                img = label("")
+                img.setPixmap(icon("file", GREEN).pixmap(20, 20))
+                layout.addWidget(img)
+                name = label(os.path.basename(path), 14, INK, True)
+                name.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Fixed)
+                layout.addWidget(name, 1)
+                dot = label("●", 13, MUTED)
+                layout.addWidget(dot)
+                line.setAttribute(Qt.WA_TransparentForMouseEvents)
+                self.list.setItemWidget(item, line)
+                self.files[path] = dict(item=item, dot=dot, status="waiting")
+                item.setToolTip(path + "\n等待处理")
+            self.files[path]["item"].setSelected(True)
+        self.list.setCurrentItem(self.files[paths[0]]["item"], QItemSelectionModel.NoUpdate)
+        self.list.blockSignals(False)
+        self.selection()
+        self.feedback(f"已加入 {len(self.files)} 份 FS，按 Ctrl 或 Shift 多选，Ctrl+A 全选")
 
-    def _on_file_select(self, _event=None):
-        path = self._active()
-        if not path:
-            self.file_title_var.set("未选择 FS")
-            self.score_var.set("尚未体检")
-            self._show_issues([])
-            for tab in self.sql_nb.tabs():
-                self.sql_nb.forget(tab)
+    def selected(self):
+        return [item.data(Qt.UserRole) for item in self.list.selectedItems() if not item.isHidden()]
+
+    def filter_files(self, text):
+        self.list.blockSignals(True)
+        first = None
+        for path, data in self.files.items():
+            item = data["item"]
+            hide = text.casefold() not in os.path.basename(path).casefold()
+            if hide:
+                item.setSelected(False)
+            elif first is None:
+                first = item
+            item.setHidden(hide)
+        if first and not self.selected():
+            self.list.setCurrentItem(first)
+            first.setSelected(True)
+        self.list.blockSignals(False)
+        self.selection()
+
+    def menu(self, pos):
+        if self.batch:
             return
-        state = self.files[path]
-        self.file_title_var.set(state["name"])
-        st = state.get("structure")
-        if st:
-            self.score_var.set(
-                "%s｜评分 %s｜问题 %s 条｜%s" % (
-                    "结构体检通过" if st["passed"] else "结构体检未通过",
-                    st["score"], len(st["issues"]), st["sheet"]))
-            self._show_issues(st["issues"])
-        else:
-            self.score_var.set("尚未体检")
-            self._show_issues([])
-        self._show_sql_for_active()
+        menu = W.QMenu(self)
+        menu.addAction("从列表移除", self.remove_selected)
+        menu.addAction("全部清空", self.clear_all)
+        menu.exec(self.list.viewport().mapToGlobal(pos))
 
-    def _show_issues(self, issues):
-        for item in self.issue_tree.get_children():
-            self.issue_tree.delete(item)
-        for row in issues:
-            level = row.get("level", "")
-            self.issue_tree.insert(
-                "", "end",
-                values=(level, row.get("where", ""), row.get("what", ""),
-                        row.get("fix", "")),
-                tags=(level,))
+    def remove_selected(self):
+        if not self.batch:
+            self.list.blockSignals(True)
+            for path in self.selected():
+                item = self.files.pop(path)["item"]
+                self.list.takeItem(self.list.row(item))
+            self.list.blockSignals(False)
+            self.filter_files(self.search.text())
 
-    def _set_status(self, path, status):
-        if path not in self.files:
-            return
-        self.files[path]["status"] = status
-        tag = status if status in ("ok", "warn", "blocked", "error") else ""
-        self.file_tree.item(path, values=(
-            self.files[path]["name"], STATUS_LABEL.get(status, status)), tags=(tag,))
+    def clear_all(self):
+        if not self.batch:
+            self.files.clear()
+            self.list.clear()
+            self.search.clear()
+            self.selection()
+            self.feedback("文件列表已清空")
 
-    # ------------------------------------------------------------ actions
-    def settings(self):
-        try:
-            threshold = int(float(self.threshold_var.get().strip()))
-        except ValueError:
-            raise ValueError("体检阈值必须是 0–100 的整数")
-        if not 0 <= threshold <= 999999:
-            raise ValueError("体检阈值必须在 0–999999 之间")
-        dt = self.dt_var.get().strip()
-        if dt:
-            datetime.date.fromisoformat(dt)
-        return {
-            "threshold": threshold,
-            "dt": dt,
-            "quick": self.quick_var.get(),
-            "catalog": "hive_catalog_hms",
-            "layer": "",
-        }
+    def selection(self):
+        paths = self.selected()
+        current = self.list.currentItem()
+        path = current.data(Qt.UserRole) if current and current.isSelected() and not current.isHidden() else None
+        self.path = path or (paths[0] if paths else None)
+        self.count.setText(str(len(self.files)))
+        self.clear.setEnabled(bool(self.files) and not self.batch)
+        self.single.setEnabled(bool(paths) and not self.batch)
+        if not self.batch:
+            self.run_btn.setEnabled(bool(paths))
+            self.run_btn.setText(" 一键加工" + (f" ({len(paths)})" if len(paths) > 1 else ""))
+        self.stack.setCurrentIndex(1 if self.path else 0)
+        self.prompt.setText("没有匹配项，请修改搜索词" if self.search.text() and not paths
+                            else "选择左侧文件或拖入新的 FS" if self.files
+                            else "将 FS 文件或文件夹拖到这里")
+        self.title.setText(os.path.basename(self.path) if self.path else "FS 工作台")
+        self.title.setToolTip(self.path or "")
+        self.badge.setVisible(bool(self.path))
+        self.display(reset=True)
 
-    def start(self, action):
-        if self.busy:
-            messagebox.showinfo("正在处理", "当前批次尚未结束")
-            return
-        files = self._selected()
-        if not files:
-            messagebox.showinfo("没有 FS", "请先添加要处理的 FS")
-            return
-        try:
-            settings = self.settings()
-        except (ValueError, TypeError) as exc:
-            messagebox.showerror("参数错误", str(exc))
-            return
-        busy = WB.find_busy_files(files)
-        if busy:
-            detail = "\n".join("%s：%s" % (os.path.basename(p), reason)
-                               for p, reason in busy[:12])
-            messagebox.showerror(
-                "文件被占用",
-                "以下 FS 正被 WPS/Excel 等程序占用。\n"
-                "请全部关闭并保存后重新执行：\n\n" + detail)
-            self.log_line("已阻止执行：有 %d 份 FS 被占用" % len(busy))
-            return
-
-        self.busy = True
-        self.cancel_event.clear()
-        self._set_buttons(False)
-        self.status_var.set("正在处理 %d 份 FS…" % len(files))
-        write_sheet = bool(self.sheet_var.get())
-        threading.Thread(
-            target=self._work,
-            args=(action, files, settings, write_sheet),
-            daemon=True,
-        ).start()
-
-    def cancel(self):
-        if self.busy:
-            self.cancel_event.set()
-            self.status_var.set("已请求停止：当前步骤结束后停止")
-
-    def _work(self, action, files, settings, write_sheet):
-        done = 0
-        for n, path in enumerate(files, 1):
-            if self.cancel_event.is_set():
-                break
-            name = os.path.basename(path)
-            self.q.put(("row", path, "running"))
-            self.q.put(("log", "[%d/%d] %s" % (n, len(files), name)))
-            try:
-                if action in ("full", "naming"):
-                    naming = WB.run_naming(
-                        path, log=lambda text, p=path: self.q.put(("log", text)))
-                    self.q.put(("naming", path, naming))
-                    if action == "naming":
-                        self.q.put(("row", path, "ok"))
-
-                if action in ("full", "structure", "expansion", "hive"):
-                    structure = WB.run_structure(
-                        path, settings, write_sheet=write_sheet,
-                        include_check_sql=action in ("full", "expansion"),
-                        log=lambda text, p=path: self.q.put(("log", text)))
-                    self.q.put(("structure", path, structure))
-                    if not structure["passed"]:
-                        self.q.put(("row", path, "blocked"))
-                        if action == "hive":
-                            self.q.put(("log", "结构体检未通过，禁止生成 Hive SQL"))
-                        done += 1
-                        continue
-                    else:
-                        self.q.put(("row", path, "ok"
-                                    if action in ("structure", "expansion") else "warn"))
-
-                    if action in ("structure", "expansion"):
-                        done += 1
-                        continue
-
-                if action in ("full", "hive"):
-                    hive = WB.run_hive_sql(
-                        path, settings,
-                        log=lambda text, p=path: self.q.put(("log", text)))
-                    self.q.put(("hive", path, hive))
-                    self.q.put(("row", path,
-                                "ok" if hive["status"] == "sql" else
-                                "warn" if hive["status"] == "draft" else "blocked"))
-
-                done += 1
-            except SystemExit as exc:
-                self.q.put(("row", path, "error"))
-                self.q.put(("log", "%s：%s" % (name, exc)))
-            except Exception:
-                self.q.put(("row", path, "error"))
-                self.q.put(("log", "%s 出错：\n%s" % (name, traceback.format_exc())))
-        self.q.put(("end", done))
-
-    # --------------------------------------------------------------- SQL
-    def _store_sql(self, kind, text, state, path):
-        box = self.sql_store.setdefault(path, {})
-        box[kind] = {"text": text, "status": state}
-        if path == self._active():
-            self._show_sql_for_active()
-
-    def _show_sql_for_active(self):
-        for tab in self.sql_nb.tabs():
-            self.sql_nb.forget(tab)
-        path = self._active()
-        if not path:
-            return
-        box = self.sql_store.get(path, {})
-        for key, title in (("check", "膨胀检查 SQL"), ("hive", "Hive SQL")):
-            item = box.get(key)
-            if not item or not item.get("text"):
-                continue
-            self._sql_tab(title, item["text"])
-
-    def _sql_tab(self, title, text):
-        frame = tk.Frame(self.sql_nb, bg="white")
-        yscroll = tk.Scrollbar(frame, orient="vertical", width=18, takefocus=False)
-        xscroll = tk.Scrollbar(frame, orient="horizontal", takefocus=False)
-        view = tk.Text(frame, font=MONO, wrap="none", undo=False,
-                       bg="#fbfcfe", fg="#202a36", insertbackground="#202a36",
-                       relief="flat", padx=8, pady=8)
-        view.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
-        yscroll.configure(command=view.yview)
-        xscroll.configure(command=view.xview)
-        view.grid(row=0, column=0, sticky="nsew")
-        yscroll.grid(row=0, column=1, sticky="ns")
-        xscroll.grid(row=1, column=0, sticky="ew")
-        frame.rowconfigure(0, weight=1)
-        frame.columnconfigure(0, weight=1)
-        view.insert("1.0", text or "")
-        self._highlight_sql(view)
-        view.configure(state="disabled")
-        self._bind_sql_scroll(view, yscroll, xscroll)
-        self.sql_nb.add(frame, text=title)
-
-    def _bind_sql_scroll(self, view, yscroll, xscroll):
-        def wheel(event):
-            if getattr(event, "num", None) == 4:
-                units = -3
-            elif getattr(event, "num", None) == 5:
-                units = 3
-            else:
-                delta = getattr(event, "delta", 0)
-                units = -3 if delta > 0 else 3 if delta < 0 else 0
-            if units:
-                view.yview_scroll(units, "units")
-            return "break"
-
-        for widget in (view, yscroll, xscroll):
-            widget.bind("<MouseWheel>", wheel)
-            widget.bind("<Button-4>", wheel)
-            widget.bind("<Button-5>", wheel)
-        view.bind("<Button-1>", lambda _e: view.focus_set())
-        view.bind("<Prior>", lambda _e: (view.yview_scroll(-1, "pages"), "break")[1])
-        view.bind("<Next>", lambda _e: (view.yview_scroll(1, "pages"), "break")[1])
-        view.bind("<Home>", lambda _e: (view.yview_moveto(0), "break")[1])
-        view.bind("<End>", lambda _e: (view.yview_moveto(1), "break")[1])
-
-    def _highlight_sql(self, widget):
-        widget.tag_configure("kw", foreground="#075985", font=("Consolas", 10, "bold"))
-        widget.tag_configure("comment", foreground="#6b7280")
-        widget.tag_configure("string", foreground="#9a3412")
-        text = widget.get("1.0", "end-1c")
-        for match in re.finditer(r"--[^\n]*|/\*.*?\*/", text, re.S):
-            widget.tag_add("comment", "1.0+%dc" % match.start(),
-                           "1.0+%dc" % match.end())
-        for match in re.finditer(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"", text):
-            widget.tag_add("string", "1.0+%dc" % match.start(),
-                           "1.0+%dc" % match.end())
-        for match in re.finditer(
-                r"\b(SELECT|FROM|LEFT|RIGHT|INNER|JOIN|ON|WHERE|GROUP|BY|"
-                r"ORDER|HAVING|AS|WITH|UNION|ALL|CASE|WHEN|THEN|ELSE|END|"
-                r"COUNT|SUM|AVG|MIN|MAX|CONCAT|SUBSTR|COALESCE|DISTINCT)\b",
-                text, re.I):
-            widget.tag_add("kw", "1.0+%dc" % match.start(),
-                           "1.0+%dc" % match.end())
-
-    def _current_sql(self):
-        tab = self.sql_nb.select()
-        if not tab:
-            return ""
-        frame = self.root.nametowidget(tab)
-        for child in frame.winfo_children():
-            if isinstance(child, tk.Text):
-                return child.get("1.0", "end-1c")
-        return ""
-
-    def copy_sql(self):
-        text = self._current_sql()
-        if not text:
-            messagebox.showinfo("没有 SQL", "当前没有可复制的 SQL")
-            return
-        self.root.clipboard_clear()
-        self.root.clipboard_append(text)
-        self.status_var.set("SQL 已复制到剪贴板")
-
-    def export_sql(self):
-        text = self._current_sql()
-        path = self._active()
-        if not text or not path:
-            messagebox.showinfo("没有 SQL", "当前没有可导出的 SQL")
-            return
-        title = self.sql_nb.tab(self.sql_nb.select(), "text").replace(" ", "")
-        initial = "%s-%s.sql" % (os.path.splitext(os.path.basename(path))[0], title)
-        target = filedialog.asksaveasfilename(
-            title="导出 SQL", initialfile=initial,
-            defaultextension=".sql",
-            filetypes=[("SQL 文件", "*.sql"), ("全部文件", "*.*")])
-        if target:
-            WB.save_text(target, text)
-            self.status_var.set("SQL 已导出：" + target)
-            self.log_line("导出 SQL：" + target)
-
-    # ------------------------------------------------------------- utility
-    def log_line(self, text):
-        line = "[%s] %s\n" % (datetime.datetime.now().strftime("%H:%M:%S"), text)
-        self.log.configure(state="normal")
-        self.log.insert("end", line)
-        self.log.see("end")
-        self.log.configure(state="disabled")
-
-    def _set_buttons(self, enabled):
-        for btn in self.buttons:
-            try:
-                btn.configure(state="normal" if enabled else "disabled")
-            except Exception:
-                pass
-
-    def _drain(self):
-        try:
-            while True:
-                event = self.q.get_nowait()
-                kind = event[0]
-                if kind == "log":
-                    self.log_line(event[1])
-                elif kind == "row":
-                    self._set_status(event[1], event[2])
-                elif kind == "naming":
-                    self.files[event[1]]["naming"] = event[2]
-                elif kind == "structure":
-                    path, data = event[1], event[2]
-                    self.files[path]["structure"] = data
-                    if data.get("check_sql"):
-                        self._store_sql("check", data["check_sql"], "ok", path)
-                    if path == self._active():
-                        self._on_file_select()
-                elif kind == "hive":
-                    path, data = event[1], event[2]
-                    self.files[path]["hive"] = data
-                    if data.get("sql"):
-                        self._store_sql("hive", data["sql"], data["status"], path)
-                    if path == self._active():
-                        self._show_sql_for_active()
-                elif kind == "end":
-                    self.busy = False
-                    self._set_buttons(True)
-                    if self.cancel_event.is_set():
-                        self.status_var.set("已停止，已完成 %d 份" % event[1])
-                    else:
-                        self.status_var.set("处理结束，已完成 %d 份" % event[1])
-        except queue.Empty:
-            pass
-        self.root.after(80, self._drain)
-
-    def open_fs(self):
-        path = self._active()
-        if path:
-            os.startfile(path)
+    def display(self, reset=False):
+        data = self.files.get(self.path, {})
+        st = data.get("structure") or {}
+        naming = data.get("naming") or {}
+        hive = data.get("hive") or {}
+        status = data.get("status", "waiting")
+        caption, color = STATUS[status]
+        if status == "ok" and st:
+            caption = "已通过"
+        self.badge.setText(caption)
+        self.badge.setToolTip(data.get("error", ""))
+        self.badge.setStyleSheet(f"color:{color};background:#15{color[1:]};padding:4px 9px;border-radius:6px;")
+        done = [bool(naming), st.get("passed") or data.get("step") == 2,
+                bool(st.get("check_sql")), hive.get("status") == "sql"]
+        for i, marker in enumerate(self.steps):
+            symbol, bg, fg = str(i + 1), "#e8eef6", MUTED
+            if done[i]:
+                symbol, bg, fg = "✓", GREEN, "white"
+            if data.get("step") == i and status in ("running", "blocked", "error"):
+                symbol, bg, fg = ("…", BLUE, "white") if status == "running" else ("!", RED, "white")
+            if (i == 3 and hive.get("status") == "draft") or (i == 2 and data.get("expansion") and not done[i]):
+                symbol, bg, fg = "!", ORANGE, "white"
+            marker.setText(symbol)
+            marker.setStyleSheet(f"background:{bg};color:{fg};font-weight:bold;border-radius:12px;")
+        for widget, number in zip(self.numbers, [st.get("score"), st.get("field_count", naming.get("n")),
+                                                naming.get("todo"), naming.get("roots")]):
+            widget.setText(str(number) if number is not None else "—")
+        score_color = GREEN if st.get("passed") else RED if st else MUTED
+        self.numbers[0].setStyleSheet(f"font-size:25px;font-weight:bold;color:{score_color};")
+        message = data.get("error") or ("体检通过，未发现问题" if st.get("passed") else
+                                       "正在处理…" if status == "running" else
+                                       "尚未体检，点击「一键加工」或在「单步执行」中选择结构体检")
+        self.issues.update_rows([(row["level"], row["where"], row["what"], row["fix"])
+                                 for row in st.get("issues", [])], message, reset)
+        self.names.update_rows(naming.get("details", []), data.get("error") or
+                               "尚未执行字段命名。命名结果会写回 FS 原文件。", reset)
+        hint = "尚未生成，请在「单步执行」中运行对应步骤"
+        if st and not st["passed"]:
+            hint = "结构体检未通过，已阻止 SQL 生成。请先处理体检问题。"
+        if data.get("error"):
+            hint = data["error"]
+        for page, text in ((self.check_sql, st.get("check_sql")), (self.hive_sql, hive.get("sql"))):
+            sql = text if st.get("passed") and status != "error" else ""
+            note = hint
+            if sql:
+                note = "仅保存在内存中，导出后才写入文件"
+                if page == self.hive_sql and hive["status"] == "draft":
+                    note = "草稿 · 未通过校验，禁止直接上线"
+            elif page == self.check_sql and st.get("check_notes"):
+                note = "\n".join(st["check_notes"])
+            elif page == self.hive_sql and hive.get("msg"):
+                note = hive["msg"]
+            page.show_result(self.path, sql or "", note)
 
     def open_sheet(self, sheet):
-        path = self._active()
-        if path:
-            activate_sheet(path, sheet)
-            os.startfile(path)
-
-    def close(self):
-        if self.busy and not messagebox.askyesno(
-                "仍在处理", "当前批次仍在运行，确定关闭窗口？"):
+        if not self.path or self.batch:
             return
-        self.cancel_event.set()
-        self.root.destroy()
+        try:
+            if sheet and WB.find_busy_files([self.path]):
+                W.QMessageBox.information(self, "文件被占用", "请先保存并关闭该 FS，再定位工作表。")
+                return
+            if sheet and not activate_sheet(self.path, sheet):
+                W.QMessageBox.information(self, "无法定位工作表", f"请确认文件中已生成「{sheet}」工作表。")
+                return
+            os.startfile(self.path)
+        except OSError as exc:
+            W.QMessageBox.warning(self, "打开失败", str(exc))
 
-    def run(self):
-        self.root.mainloop()
+    def run_or_stop(self):
+        if self.batch:
+            self.batch.requestInterruption()
+            self.run_btn.setEnabled(False)
+            self.feedback("已请求停止，等待当前步骤完成")
+        else:
+            self.start("full")
+
+    def start(self, action):
+        paths = self.selected()
+        if self.batch or not paths:
+            return
+        busy = WB.find_busy_files(paths)
+        if busy:
+            self.feedback(f"已阻止整批加工，{len(busy)} 份文件被占用或无法访问")
+            W.QMessageBox.warning(self, "文件被占用", "请先保存并关闭以下 FS，再执行整批加工。\n" +
+                                  "\n".join(p for p, _ in busy))
+            return
+        self.tabs.setCurrentIndex({"naming": 1, "expansion": 2, "hive": 3}.get(action, 0))
+        self.batch = Batch(paths, action, self.settings.copy())
+        self.batch.log.connect(self.feedback)
+        self.batch.changed.connect(self.change)
+        self.batch.finished.connect(self.finish)
+        self.run_btn.setText("停止")
+        self.run_btn.setIcon(icon("info", "white"))
+        for w in [self.add, self.folder, self.single, self.clear, self.config, self.search, *self.links]:
+            w.setEnabled(False)
+        self.batch.start()
+
+    def change(self, path, updates):
+        data = self.files[path]
+        data.update(updates)
+        caption, color = STATUS[data["status"]]
+        data["dot"].setStyleSheet(f"color:{color};font-size:13px;")
+        data["item"].setToolTip(path + "\n" + caption + "\n" + data.get("error", ""))
+        if path == self.path:
+            self.display(reset=data["status"] == "running")
+            if data["status"] in ("blocked", "error") and not data.get("hive"):
+                self.tabs.setCurrentIndex(0)
+
+    def finish(self):
+        batch = self.batch
+        self.batch = None
+        for w in [self.add, self.folder, self.config, self.search, *self.links]:
+            w.setEnabled(True)
+        self.run_btn.setIcon(icon("play", "white"))
+        self.selection()
+        states = [self.files[path]["status"] for path in batch.paths[:batch.done]]
+        caption = "已停止" if "stopped" in states or batch.done < len(batch.paths) else "处理结束"
+        self.feedback(f"{caption}    共 {len(batch.paths)} 份    已处理 {batch.done} 份    "
+                      f"未通过 {states.count('blocked')} 份    失败 {states.count('error')} 份")
+        if "error" in states and self.log.isHidden():
+            self.toggle_log()
+        batch.deleteLater()
+
+    def closeEvent(self, event):
+        if self.batch:
+            event.ignore()
+            self.feedback("加工中，请先停止，待当前步骤结束后关闭窗口。")
+        else:
+            event.accept()
 
 
 if __name__ == "__main__":
-    ToolApp().run()
+    app = W.QApplication(sys.argv)
+    window = ToolApp()
+    if len(sys.argv) > 1:
+        window.add_paths(sys.argv[1:])
+    window.show()
+    sys.exit(app.exec())
