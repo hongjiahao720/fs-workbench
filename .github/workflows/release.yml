@@ -1,0 +1,54 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONPATH: ${{ github.workspace }}
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.15'
+          allow-prereleases: true
+      - name: Install dependencies
+        run: python -m pip install openpyxl==3.1.5 tkinterdnd2==0.7.0 pyinstaller==6.22.3
+      - name: Check demo dictionary and workbench
+        shell: python
+        run: |
+          import fs_entity, fs_tool_gui
+          assert fs_entity.judge("图书")
+          assert fs_entity.ask_rule("书架类型")
+          app = fs_tool_gui.ToolApp()
+          app.root.update_idletasks()
+          app.close()
+      - name: Build Windows app
+        run: python -m PyInstaller --noconfirm FS-Workbench.spec
+      - name: Verify bundled dictionary
+        shell: python
+        run: |
+          from pathlib import Path
+          from PyInstaller.archive.readers import CArchiveReader
+          from fspaths import SEEDS
+          archive = CArchiveReader("dist/FS-Workbench.exe")
+          assert {n for n in archive.toc if n.endswith((".csv", ".xlsx"))} == set(SEEDS)
+          for name in SEEDS:
+              assert archive.extract(name) == (Path("demo") / name).read_bytes()
+      - name: Package Windows ZIP
+        run: Compress-Archive -LiteralPath dist/FS-Workbench.exe, README.md -DestinationPath dist/fs-workbench-windows.zip
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$env:GITHUB_REF_NAME" dist/fs-workbench-windows.zip --verify-tag --title "FS 加工处理工具 $env:GITHUB_REF_NAME（Windows）" --notes "下载 fs-workbench-windows.zip 并完整解压，双击 FS-Workbench.exe。仅含演示词库。正式使用前请配置本地 data 目录，详见 README。" --generate-notes

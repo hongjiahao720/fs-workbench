@@ -28,3 +28,15 @@ python -m venv .venv
 ~~~
 
 产物位于 dist。打包时会嵌入 demo 目录全部内容，请只保留示例数据。协作开发请在独立分支修改，提交前检查变更文件并使用测试副本验证重复加工结果。
+
+## 自动发布
+
+日常推送分支不会发布。确认 main 上的代码已通过测试、demo 只含示例数据后，在干净的 main 分支执行以下命令。请将示例版本号替换为本次新版本。
+
+~~~powershell
+git pull --ff-only
+git tag v0.2.0
+git push origin refs/tags/v0.2.0
+~~~
+
+推送匹配 v*.*.* 的标签会触发 Windows release。工作流检查界面初始化和词库，生成并检查 Windows 包，再上传到 Releases。可在 Actions 查看运行结果。请勿重复使用已发布的标签。
