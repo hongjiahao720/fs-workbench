@@ -6,11 +6,16 @@ import sys
 import traceback
 import zipfile
 
+import fs_theme as theme
 from PySide6 import QtWidgets as W
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QItemSelectionModel
+from PySide6.QtCore import Qt, QSettings, QThread, Signal, QSize, QItemSelectionModel
 from PySide6.QtGui import QShortcut
 
 import fspaths
+import fs_ai
+import fs_agent
+from fs_assistant_ui import Assistant
+from studio_ui import Studio
 import fs_model_name as FMN
 import fs_workbench as WB
 from fs_ui import (BLUE, GREEN, INK, MUTED, ORANGE, PURPLE, RED, STYLE,
@@ -82,13 +87,32 @@ class Batch(QThread):
                 self.log.emit(traceback.format_exc())
             self.done += 1
 
+    def review(self, path, st, sql=""):
+        phase = "SQL 复核" if sql else "业务逻辑检查"
+        self.log.emit("DeepSeek · " + phase)
+        try:
+            issues = fs_agent.review(path, st, sql)
+        except Exception as exc:
+            note = phase + "未完成，已退回规则模式：" + str(exc)
+            self.log.emit(note)
+            self.changed.emit(path, dict(ai_note=note))
+            return "warn"
+        if not issues:
+            return "ok"
+        note = "；".join(issues)
+        st = dict(st,passed=False,check_sql="",issues=list(st["issues"]))
+        st["issues"].extend(dict(level="阻断",where=phase,what=x,fix="前往 AI 助手核对业务口径") for x in issues)
+        self.changed.emit(path,dict(status="blocked",step=4 if sql else 2,structure=st.copy(),ai_note=note,hive=None))
+        self.log.emit(note)
+        return "blocked"
+
     def process(self, path):
         action = self.action
         model = action in ("full", "model")
         naming = action in ("full", "naming")
         # 新一轮开始就撤下旧体检和 SQL，失败或停止时也不能显示旧结果。
         state = dict(status="running", step=0 if model else 1, structure=None,
-                     hive=None, error="", expansion=False)
+                     hive=None, error="", expansion=False, ai_note="")
         if model:
             state["model"] = None
         if naming:
@@ -112,7 +136,7 @@ class Batch(QThread):
                                              status="blocked", step=0, error="没选主题域"))
                 return
         if naming:
-            result = WB.run_naming(path, log=self.log.emit)
+            result = WB.run_naming(path, log=self.log.emit, ai=self.settings.get("ai"))
             status = "warn" if result["todo"] else "ok"
             self.changed.emit(path, dict(naming=result, step=2,
                                          status=status if action == "naming" else "running"))
@@ -130,6 +154,15 @@ class Batch(QThread):
             return
         hive = action in ("full", "hive")
         status = "warn" if expansion and not st["check_sql"] else "ok"
+        if self.settings.get("logic"):
+            verdict = self.review(path,st)
+            if verdict=="blocked":
+                return
+            if verdict=="warn":
+                status="warn"
+        if self.isInterruptionRequested():
+            self.changed.emit(path,dict(status="stopped"))
+            return
         self.changed.emit(path, dict(structure=st, step=4, expansion=expansion,
                                      status="running" if hive else status))
         if hive:
@@ -137,6 +170,12 @@ class Batch(QThread):
                 self.changed.emit(path, dict(status="stopped"))
                 return
             result = WB.run_hive_sql(path, self.settings, log=self.log.emit)
+            if self.settings.get("review") and result.get("sql"):
+                verdict = self.review(path,st,result["sql"])
+                if verdict=="blocked":
+                    return
+                if verdict=="warn":
+                    status="warn"
             status = {"sql": status, "draft": "warn", "blocked": "blocked"}.get(
                 result["status"], "error")
             self.changed.emit(path, dict(hive=result, status=status, step=4,
@@ -148,7 +187,9 @@ class ToolApp(W.QMainWindow):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(icon("layers", BLUE))
-        self.setStyleSheet(STYLE)
+        self.appearance = QSettings(os.path.join(os.path.dirname(fs_ai.config_path()),"appearance.ini"),QSettings.IniFormat)
+        theme.apply_theme(self,self.appearance.value("dark",False,type=bool))
+        theme.style(self, STYLE)
         available = self.screen().availableGeometry()
         self.resize(min(1350, available.width() - 35), min(830, available.height() - 65))
         self.setMinimumSize(980, 610)
@@ -157,7 +198,7 @@ class ToolApp(W.QMainWindow):
         self.batch = None
         self.settings = dict(threshold=60, dt="", quick=False, write_sheet=False,
                              catalog="hive_catalog_hms", layer="",
-                             domain="", suffix="_df")
+                             domain="", suffix="_df", ai=bool(fs_ai.load_config().get("ai")))
         self.home = fspaths.ensure()
         root = W.QWidget()
         self.setCentralWidget(root)
@@ -170,7 +211,7 @@ class ToolApp(W.QMainWindow):
         logo.setPixmap(icon("layers", BLUE).pixmap(28, 28))
         header.addWidget(logo)
         header.addWidget(label("FS 加工处理工具", 18, INK, True))
-        header.addWidget(label("v0.2.0", 13, MUTED))
+        header.addWidget(label("AI 工作台", 13, MUTED))
         header.addStretch()
         self.library = label("", 13)
         header.addWidget(self.library)
@@ -182,7 +223,17 @@ class ToolApp(W.QMainWindow):
         split = W.QSplitter()
         split.setHandleWidth(1)
         split.setChildrenCollapsible(False)
-        outer.addWidget(split, 1)
+        self.pages = W.QTabWidget()
+        self.assistant = Assistant(self)
+        self.pages.addTab(split, "FS 工作台")
+        self.pages.addTab(self.assistant, "AI 助手")
+        self.pages.addTab(self.assistant.library, "知识库")
+        self.studio = Studio(self)
+        for chat,studio in [(self.assistant.mode,self.studio.mode),(self.assistant.thinking,self.studio.effort)]:
+            chat.currentTextChanged.connect(studio.setCurrentText)
+            studio.currentTextChanged.connect(chat.setCurrentText)
+        self.pages.insertTab(1,self.studio,"SQL 工作区")
+        outer.addWidget(self.pages, 1)
         side = W.QFrame()
         side.setObjectName("sidebar")
         side.setMinimumWidth(220)
@@ -193,7 +244,7 @@ class ToolApp(W.QMainWindow):
         left.addLayout(row)
         row.addWidget(label("文件列表", 16, INK, True))
         self.count = label("0", 13, BLUE, True)
-        self.count.setStyleSheet("background:#deebff;color:#2359bd;border-radius:6px;padding:2px 7px;")
+        theme.style(self.count, "background:#deebff;color:#2359bd;border-radius:6px;padding:2px 7px;")
         row.addWidget(self.count)
         row.addStretch()
         self.add = button("", self.pick_files, "add", True)
@@ -217,6 +268,16 @@ class ToolApp(W.QMainWindow):
         QShortcut("Delete", self.list, context=Qt.WidgetShortcut, activated=self.remove_selected)
         left.addWidget(self.list, 1)
         self.clear = button(" 清空列表", self.clear_all, "trash")
+        ai_config = fs_ai.load_config()
+        self.ai_options = {}
+        left.addWidget(label("DeepSeek 增强", 13, BLUE, True))
+        for key,title in (("ai","AI 辅助字段命名"),("logic","AI 检查特殊业务逻辑"),("review","AI 复核 Hive SQL")):
+            opt = W.QCheckBox(title)
+            opt.setChecked(bool(ai_config.get(key)))
+            opt.toggled.connect(lambda value,k=key:self.settings.update({k:value}))
+            self.ai_options[key]=opt
+            self.settings[key]=opt.isChecked()
+            left.addWidget(opt)
         left.addWidget(self.clear)
 
         pane = W.QWidget()
@@ -270,7 +331,7 @@ class ToolApp(W.QMainWindow):
         self.stack = W.QStackedWidget()
         main.addWidget(self.stack, 1)
         welcome = W.QFrame()
-        welcome.setStyleSheet("QFrame#drop {background:#f7faff;border:2px dashed #c0d5fa;border-radius:14px;}")
+        theme.style(welcome, "QFrame#drop {background:#f7faff;border:2px dashed #c0d5fa;border-radius:14px;}")
         welcome.setObjectName("drop")
         self.stack.addWidget(welcome)
         intro = box(welcome, True, gap=15)
@@ -302,7 +363,7 @@ class ToolApp(W.QMainWindow):
             if i:
                 line = W.QFrame()
                 line.setFixedHeight(2)
-                line.setStyleSheet("background:#dce4ef;")
+                theme.style(line, "background:#dce4ef;")
                 flow.addWidget(line, 1)
             marker = label("")
             marker.setFixedSize(25, 25)
@@ -318,7 +379,7 @@ class ToolApp(W.QMainWindow):
             ("待确认", "info", ORANGE, "#fff7e9"), ("缺词根", "book", PURPLE, "#f4efff")):
             card = W.QFrame()
             card.setObjectName("card")
-            card.setStyleSheet(f"QFrame#card {{background:{bg};border-radius:10px;}}")
+            theme.style(card, f"QFrame#card {{background:{bg};border-radius:10px;}}")
             cards.addWidget(card, 1)
             line = box(card, margins=(14, 9, 10, 9), gap=12)
             pic = label("")
@@ -340,15 +401,18 @@ class ToolApp(W.QMainWindow):
         self.issues = Results(("级别", "位置", "问题", "修改建议"),
                               [all_rows, ("阻断", RED, "#fff0f1"), ("严重", "#c15816", "#fff2e8"),
                                ("警告", "#926200", "#fff8df")], [85, 175, 0, 0])
-        self.names = Results(("状态", "序号", "字段名称", "英文名称", "命名依据 / 待确认原因"),
+        self.names = Results(("状态", "序号", "字段名称", "英文名称", "命名依据 / 待确认原因", "AI候选（参考）"),
                              [all_rows, ("已生成", GREEN, "#e6f8ef"), ("待确认", ORANGE, "#fff5e3"),
-                              ("缺词根", PURPLE, "#f3eeff")], [88, 64, 0, 0, 0])
+                              ("缺词根", PURPLE, "#f3eeff")], [88, 64, 0, 0, 0, 0])
         self.tabs.addTab(self.issues, "体检结果")
         self.tabs.addTab(self.names, "字段命名")
         self.check_sql = SqlPage(STEPS[3], self.feedback)
         self.hive_sql = SqlPage(STEPS[4], self.feedback)
         for page in (self.check_sql, self.hive_sql):
             self.tabs.addTab(page, page.title)
+            edit_btn = button("去编辑",lambda _,p=page:self.edit_generated(p))
+            page.layout().itemAt(0).layout().addWidget(edit_btn)
+            page.edit_btn = edit_btn
         row = box(None)
         body.addLayout(row)
         self.links = []
@@ -357,6 +421,12 @@ class ToolApp(W.QMainWindow):
             btn = button(" " + text, lambda _, n=sheet: self.open_sheet(n), key)
             row.addWidget(btn)
             self.links.append(btn)
+        self.rule_btn = button(" 记规则", self.remember_rule, "book")
+        self.rule_btn.setToolTip("用一句自然语言告诉 AI 一条命名规则，确认后写进知识库（20/22/23/24/26）")
+        row.addWidget(self.rule_btn)
+        self.handoff = button("前往 AI 助手",self.assistant.handoff)
+        self.handoff.setObjectName("primary")
+        row.addWidget(self.handoff)
         row.addStretch()
 
         self.log = W.QPlainTextEdit()
@@ -389,7 +459,7 @@ class ToolApp(W.QMainWindow):
     def check_library(self):
         missing = [n for n in fspaths.SEEDS if not os.path.isfile(os.path.join(self.home, n))]
         self.library.setText("●  词库缺文件" if missing else "●  词库已加载")
-        self.library.setStyleSheet(f"color:{RED if missing else GREEN};font-size:13px;")
+        theme.style(self.library, f"color:{RED if missing else GREEN};font-size:13px;")
         self.library.setToolTip("\n".join([self.home] + missing))
 
     def configure(self):
@@ -398,6 +468,11 @@ class ToolApp(W.QMainWindow):
         dlg.setMinimumWidth(430)
         form = W.QFormLayout(dlg)
         form.setSpacing(15)
+        mode = W.QComboBox()
+        mode.setObjectName("appearanceMode")
+        mode.addItems(["浅色", "深色"])
+        mode.setCurrentIndex(int(self.appearance.value("dark",False,type=bool)))
+        form.addRow("界面主题",mode)
         threshold = W.QSpinBox()
         threshold.setRange(0, 999999)
         threshold.setValue(self.settings["threshold"])
@@ -413,12 +488,35 @@ class ToolApp(W.QMainWindow):
         write = W.QCheckBox("将问题写回「存在问题」工作表")
         write.setChecked(self.settings["write_sheet"])
         form.addRow(write)
+        use_ai = W.QCheckBox("字段命名时调用 AI 给「★待确认」出候选（只出候选不自动采用）")
+        use_ai.setChecked(self.ai_options["ai"].isChecked())
+        form.addRow(use_ai)
+        aicfg = fs_ai.load_config()
+        api_key = W.QLineEdit(aicfg.get("api_key", ""))
+        api_key.setEchoMode(W.QLineEdit.Password)
+        api_key.setPlaceholderText("sk-...（存本机用户目录，不进 exe）")
+        form.addRow("AI API Key", api_key)
+        ai_model = W.QLineEdit(aicfg.get("model", fs_ai.DEFAULT_MODEL))
+        form.addRow("AI 模型", ai_model)
+        ai_base = W.QLineEdit(aicfg.get("base_url", fs_ai.DEFAULT_BASE))
+        form.addRow("AI 接口地址", ai_base)
+        test_row = box(None)
+        test_msg = label("", 12, MUTED)
+        def test_ai():
+            ok, msg = fs_ai.ping({"api_key": api_key.text().strip(),
+                                  "model": ai_model.text().strip() or fs_ai.DEFAULT_MODEL,
+                                  "base_url": ai_base.text().strip() or fs_ai.DEFAULT_BASE})
+            test_msg.setText(msg)
+            theme.style(test_msg, "color:%s;font-size:12px;" % (GREEN if ok else RED))
+        test_row.addWidget(button(" 测试连接", test_ai, "play"))
+        test_row.addWidget(test_msg, 1)
+        form.addRow(test_row)
         path = label(self.home, 13, MUTED)
         path.setWordWrap(True)
         path.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow("当前词库", path)
         form.addRow(button(" 打开词库目录", lambda: os.startfile(self.home), "folder"))
-        form.addRow(label("每份 FS 加工前会重新加载词库。设置仅本次运行有效。", 12, MUTED))
+        form.addRow(label("每份 FS 加工前会重新加载词库。界面主题自动保留。", 12, MUTED))
         row = box(None)
         row.addStretch()
         row.addWidget(button("取消", dlg.reject))
@@ -434,8 +532,23 @@ class ToolApp(W.QMainWindow):
             except ValueError:
                 W.QMessageBox.warning(self, "日期无效", "请填写有效的分区日期，如 2026-12-01")
                 continue
+            dark = mode.currentIndex()==1
+            if dark != self.appearance.value("dark",False,type=bool):
+                self.appearance.setValue("dark",dark)
+                self.appearance.sync()
+                theme.apply_theme(self,dark)
+                self.studio.refresh_report_colors()
             self.settings.update(threshold=threshold.value(), dt=dt,
-                                 quick=quick.isChecked(), write_sheet=write.isChecked())
+                                 quick=quick.isChecked(), write_sheet=write.isChecked(),
+                                 ai=use_ai.isChecked())
+            try:
+                self.ai_options["ai"].setChecked(use_ai.isChecked())
+                fs_ai.save_config({**self.settings,"api_key": api_key.text().strip(),
+                                   "model": ai_model.text().strip() or fs_ai.DEFAULT_MODEL,
+                                   "base_url": ai_base.text().strip() or fs_ai.DEFAULT_BASE,
+                                   "ai": use_ai.isChecked()})
+            except Exception as exc:
+                W.QMessageBox.warning(self, "AI 配置保存失败", str(exc))
             self.check_library()
             break
 
@@ -445,8 +558,27 @@ class ToolApp(W.QMainWindow):
 
     def dropEvent(self, event):
         if not self.batch:
-            self.add_paths([u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()])
+            self.route_files([u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()])
             event.acceptProposedAction()
+
+    def route_files(self,paths):
+        scripts = [p for p in paths if p.lower().endswith(('.sql','.hql'))]
+        if len(scripts)!=len(paths):
+            self.add_paths([p for p in paths if p not in scripts])
+        if scripts:
+            self.studio.open_paths(scripts)
+            self.pages.setCurrentWidget(self.studio)
+
+    def edit_generated(self,page):
+        if self.batch or not page.sql or not page.path:
+            return
+        import fs_changes
+        from pathlib import Path
+        path = Path(page.path)
+        self.studio.add(page.sql,path.stem+'-'+page.title+'.sql',
+                        context=(str(path),fs_changes.digest(path)),
+                        dialect='hive' if page==self.hive_sql else 'starrocks')
+        self.pages.setCurrentWidget(self.studio)
 
     def pick_files(self):
         paths, _ = W.QFileDialog.getOpenFileNames(self, "添加 FS", "", "Excel 文件 (*.xlsx)")
@@ -551,6 +683,7 @@ class ToolApp(W.QMainWindow):
         self.prompt.setText("没有匹配项，请修改搜索词" if self.search.text() and not paths
                             else "选择左侧文件或拖入新的 FS" if self.files
                             else "将 FS 文件或文件夹拖到这里")
+        self.handoff.setEnabled(bool(self.path) and not self.batch)
         self.title.setText(os.path.basename(self.path) if self.path else "FS 工作台")
         self.title.setToolTip(self.path or "")
         self.badge.setVisible(bool(self.path))
@@ -597,7 +730,7 @@ class ToolApp(W.QMainWindow):
             caption = "已通过"
         self.badge.setText(caption)
         self.badge.setToolTip(data.get("error", ""))
-        self.badge.setStyleSheet(f"color:{color};background:#15{color[1:]};padding:4px 9px;border-radius:6px;")
+        theme.style(self.badge, f"color:{color};background:#15{color[1:]};padding:4px 9px;border-radius:6px;")
         done = [bool(data.get("model")), bool(naming),
                 st.get("passed") or data.get("step") == 2,
                 bool(st.get("check_sql")), hive.get("status") == "sql"]
@@ -610,12 +743,12 @@ class ToolApp(W.QMainWindow):
             if (i == 4 and hive.get("status") == "draft") or (i == 3 and data.get("expansion") and not done[i]):
                 symbol, bg, fg = "!", ORANGE, "white"
             marker.setText(symbol)
-            marker.setStyleSheet(f"background:{bg};color:{fg};font-weight:bold;border-radius:12px;")
+            theme.style(marker, f"background:{bg};color:{fg};font-weight:bold;border-radius:12px;")
         for widget, number in zip(self.numbers, [st.get("score"), st.get("field_count", naming.get("n")),
                                                 naming.get("todo"), naming.get("roots")]):
             widget.setText(str(number) if number is not None else "—")
         score_color = GREEN if st.get("passed") else RED if st else MUTED
-        self.numbers[0].setStyleSheet(f"font-size:25px;font-weight:bold;color:{score_color};")
+        theme.style(self.numbers[0], f"font-size:25px;font-weight:bold;color:{score_color};")
         message = data.get("error") or ("体检通过，未发现问题" if st.get("passed") else
                                        "正在处理…" if status == "running" else
                                        "尚未体检，点击「一键加工」或在「单步执行」中选择结构体检")
@@ -623,6 +756,9 @@ class ToolApp(W.QMainWindow):
                                  for row in st.get("issues", [])], message, reset)
         self.names.update_rows(naming.get("details", []), data.get("error") or
                                "尚未执行字段命名。命名结果会写回 FS 原文件。", reset)
+        note_ai = data.get("ai_note","")
+        self.handoff.setText("建议转 AI 处理" if status in ("blocked","error","warn") else "前往 AI 助手")
+        self.handoff.setToolTip(note_ai or "将当前 FS 和检查结果带到对话页")
         hint = "尚未生成，请在「单步执行」中运行对应步骤"
         if st and not st["passed"]:
             hint = "结构体检未通过，已阻止 SQL 生成。请先处理体检问题。"
@@ -639,7 +775,8 @@ class ToolApp(W.QMainWindow):
                 note = "\n".join(st["check_notes"])
             elif page == self.hive_sql and hive.get("msg"):
                 note = hive["msg"]
-            page.show_result(self.path, sql or "", note)
+            page.show_result(self.path, sql or "", (note_ai + "  " +note).strip())
+            page.edit_btn.setEnabled(bool(sql))
 
     def open_sheet(self, sheet):
         if not self.path or self.batch:
@@ -663,9 +800,30 @@ class ToolApp(W.QMainWindow):
         else:
             self.start("full")
 
+    def remember_rule(self):
+        if self.assistant.busy():
+            return
+        if not fs_ai.have_key():
+            W.QMessageBox.information(self, "先填 API Key", "请在右上角「设置」里填入 AI API Key。")
+            return
+        text, ok = W.QInputDialog.getText(
+            self, "记一条命名规则",
+            "用一句中文说明一条规则（例：售达以后都用 sold_to_no / 仓位是业务实体，要问编号还是名称 / 仓位表名用 bin）")
+        text = (text or "").strip()
+        if not ok or not text:
+            return
+        try:
+            res = fs_ai.parse_rule(text)
+        except Exception as exc:
+            W.QMessageBox.warning(self, "AI 解析失败", str(exc))
+            return
+        self.assistant.confirm(res)
+
     def gen_model_name(self):
+        if self.assistant.busy():
+            return
         paths = self.selected()
-        if self.batch or not paths:
+        if self.assistant.busy() or not paths:
             return
         domain = self.domain_box.currentData() or ""
         suffix = self.suffix_box.currentData() or "_df"
@@ -754,7 +912,7 @@ class ToolApp(W.QMainWindow):
         data = self.files[path]
         data.update(updates)
         caption, color = STATUS[data["status"]]
-        data["dot"].setStyleSheet(f"color:{color};font-size:13px;")
+        theme.style(data["dot"], f"color:{color};font-size:13px;")
         data["item"].setToolTip(path + "\n" + caption + "\n" + data.get("error", ""))
         if path == self.path:
             self.display(reset=data["status"] == "running")
@@ -773,15 +931,35 @@ class ToolApp(W.QMainWindow):
         caption = "已停止" if "stopped" in states or batch.done < len(batch.paths) else "处理结束"
         self.feedback(f"{caption}    共 {len(batch.paths)} 份    已处理 {batch.done} 份    "
                       f"未通过 {states.count('blocked')} 份    失败 {states.count('error')} 份")
-        if "error" in states and self.log.isHidden():
+        ignored_count = 0
+        for path in batch.paths[:batch.done]:
+            names = (self.files[path].get("structure") or {}).get("skipped", [])
+            if names:
+                ignored_count += len(names)
+                self.feedback(f"{os.path.basename(path)}  暂不处理，已忽略 {len(names)} 个字段，未取值：{'、'.join(names)}")
+        if ignored_count and batch.done > 1:
+            self.feedback(f"本批共忽略 {ignored_count} 个暂不处理字段，明细见上方日志")
+        if ("error" in states or ignored_count) and self.log.isHidden():
             self.toggle_log()
         batch.deleteLater()
 
     def closeEvent(self, event):
-        if self.batch:
+        if self.studio.stop_tasks():
+            event.ignore()
+            self.feedback('正在停止 SQL 任务，请稍后关闭')
+        elif self.assistant.job:
+            self.assistant.job.cancelled = True
+            self.assistant.job.requestInterruption()
+            event.ignore()
+            self.feedback("正在停止 AI 请求，完成后可关闭")
+        elif self.batch:
             event.ignore()
             self.feedback("加工中，请先停止，待当前步骤结束后关闭窗口。")
         else:
+            for i in range(self.studio.tabs.count()):
+                if not self.studio.can_close(self.studio.tabs.widget(i)):
+                    event.ignore()
+                    return
             event.accept()
 
 
@@ -789,6 +967,6 @@ if __name__ == "__main__":
     app = W.QApplication(sys.argv)
     window = ToolApp()
     if len(sys.argv) > 1:
-        window.add_paths(sys.argv[1:])
+        window.route_files(sys.argv[1:])
     window.show()
     sys.exit(app.exec())

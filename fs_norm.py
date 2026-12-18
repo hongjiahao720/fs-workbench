@@ -111,7 +111,7 @@ def normalize(cn):
     for a in re.findall(r"[A-Za-z]{2,}", x):
         u = a.upper()
         t = TERMS.get(u)
-        if t and "确认" not in (t.get("置信度") or ""):
+        if t and "待" not in (t.get("置信度") or ""):
             issues.append(("含英文缩写", "「%s」含 %s（含义已确认）" % (orig, u)))
         elif t:
             issues.append(("含英文缩写", "「%s」含 %s，含义待业务确认" % (orig, u)))
@@ -231,7 +231,7 @@ def blockers(cn, dtype="", length=""):
         if a.upper() in covered:
             continue          # 已在组合问句里问过，不再重复
         t = TERMS.get(a.upper())
-        if t and "确认" in (t.get("置信度") or ""):
+        if t and "待" in (t.get("置信度") or ""):
             out.append(("%s是什么意思？" % a.upper(),
                         "术语表 20-术语表.csv 标了待确认", "TERM:" + a.upper()))
         elif not t:

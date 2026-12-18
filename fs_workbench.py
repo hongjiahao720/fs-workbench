@@ -10,6 +10,7 @@ import os
 import re
 from types import SimpleNamespace
 
+import fs_ai
 import fs_check
 import fs_model_name as FMN
 import fs_namer
@@ -111,10 +112,10 @@ def run_model_name(path, domain, suffix="_df", log=None, cn_override=None):
                 source=r.get("source", ""))
 
 
-def run_naming(path, log=None):
+def run_naming(path, log=None, ai=False):
     writer = _LineWriter(log)
     with contextlib.redirect_stdout(writer):
-        result = fs_namer.run(path, "new")
+        result = fs_namer.run(path, "new", ai_flag=bool(ai))
     writer.flush()
     result["status"] = "ok"
     return result
@@ -132,6 +133,8 @@ def run_structure(path, settings, write_sheet=False, log=None,
         settings.get("layer") or None,
     )
     try:
+        if fs['passed']:
+            gen_sql_from_fs.translate_fields(fs)
         issues = [dict(item) for item in fs.get("issues", [])]
         sheet_msg = ""
         if write_sheet:
@@ -160,6 +163,7 @@ def run_structure(path, settings, write_sheet=False, log=None,
             "threshold": fs["threshold"],
             "sheet": fs.get("ws_name", ""),
             "issues": issues,
+            "skipped": fs["report"]["skipped"],
             "check_sql": sql,
             "check_notes": notes,
             "sheet_msg": sheet_msg,

@@ -35,7 +35,7 @@ DT_VAR = "'${g_biz_date}'"
 DEFAULT_FS = r''                      # 留空 = 自动在 SEARCH_DIRS 里找 .xlsx
 DEFAULT_OUT = r''                     # 留空 = 只打印到 stdout
 
-DEFAULT_AUTHOR = os.environ.get('FS_AUTHOR', '洪佳豪')
+DEFAULT_AUTHOR = os.environ.get('FS_AUTHOR') or os.environ.get('USERNAME') or 'unknown'
 
 SEARCH_DIRS = [
     os.path.join(os.path.expanduser('~'), 'Desktop'),
@@ -247,14 +247,6 @@ def parse_fields(ws, hdr_row):
             'note': get(vals, h, '备注'),
         })
         r += 1
-    # FS 缺陷兼容：『获取方式』空白且无来源表/来源字段时，视为紧跟上一行的同一口径
-    # （如「岗位类别名称」跟着「岗位类别代码」的「暂不处理」）
-    for i, f in enumerate(out):
-        if (not f['getway']) and (not f['src_table']) and (not f['src_col']) and i > 0:
-            prev = out[i - 1]
-            if prev['getway']:
-                f['getway'] = prev['getway']
-                f['_inherited'] = True
     return out
 
 
@@ -358,10 +350,18 @@ def audit_fs_structure(ws, ws_name, sources, fields, ovw, threshold,
         # 取数信息完整度（系统字段除外）
         if norm(f['tgt']) in ('INS_DT', 'DT', 'INTGRAID'):
             continue
-        if not f['src_col'] and not f['calc'] and not f.get('biz'):
-            issue(issues, LEVEL_MAJOR, loc,
-                  '既没有「来源字段」，也没有「计算逻辑/业务逻辑」，该列无法取数',
-                  '补来源字段，或写明计算方式；确实不产出就删掉这一行')
+        if f['getway'] == '暂不处理':
+            if f['src_table'] or f['src_col'] or f['calc'] or f['biz'] or norm(f['pk']) == 'Y':
+                issue(issues, LEVEL_BLOCK, loc, '暂不处理与来源、计算逻辑或主键冲突',
+                      '确认是否取数，暂不处理的非主键字段只在备注写原因')
+            else:
+                f['_skip'] = True
+            continue
+        rule = (f['calc'] + ' ' + f.get('biz', '')).strip()
+        if not f['src_col'] and (not rule or re.match(
+                r'^(?:对应|\w+的值进行对应|(?:格式\s*[:：]\s*)?YYYY-MM-DD|取|截取|[左右前后第去]|从第|转?[大小]写)', rule, re.I)):
+            issue(issues, LEVEL_BLOCK, loc, '缺来源字段，无法取值',
+                  '填写「来源表」和「来源字段」，无需取值的字段在「获取方式」写暂不处理')
         # 来源表悬空
         if f['src_table'] and sources:
             known = set()
@@ -565,17 +565,10 @@ def audit_fs_semantics(fields, exprs, report, joins):
               '计算逻辑里直接写了 SQL 片段，已原样嵌入，正确性无法自动校验',
               '确认口径无误；复杂逻辑建议在 FS 里写成「来源字段 + 计算逻辑」两句')
 
-    # 空串占位：按规范第 5 条，表里有的列不许用 '' 占位
-    for msg in report['skipped']:
-        issue(issues, LEVEL_MAJOR, msg.split(':')[0] if ':' in msg else '字段',
-              'FS 标「暂不处理」，生成的是空串占位；按规范该列应先查清（代码漏写 vs DDL 不对）',
-              '确认本期确实不产出，并在 FS「备注」里写明原因与计划；否则补取数逻辑')
-
     # join 空转：定义了 join 却没有字段引用它的列
     used = set()
     for f in fields:
-        if f.get('_expr_alias'):
-            used.add(f['_expr_alias'])
+        used.update(a for a, col in f.get('_refs', []))
     for j in joins:
         if j['alias'] not in used:
             issue(issues, LEVEL_WARN, 'join 别名 %s（%s）' % (j['alias'], j['raw']),
@@ -1225,6 +1218,7 @@ def load_fs(path, threshold=None, dt=None, quick=False, catalog='hive_catalog_hm
             '第%d行 %s: 关联关系里的「%s」不在『数据来源表』中，无法换算成别名' % (row, tgt, tbl))
 
     issues = audit_fs_structure(ws, ws.title, sources, fields, ovw, threshold, sr, fr)
+    report['skipped'] = [f["cn"] or f["tgt"] for f in fields if f.get("_skip")]
     passed, score = fs_gate(issues, threshold)
 
     main_alias, tbl2raw, inst, joins = None, {}, {}, []

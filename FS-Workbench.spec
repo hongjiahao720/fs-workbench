@@ -1,12 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
 from fspaths import SEEDS
+from PyInstaller.utils.hooks import collect_submodules
 
 a = Analysis(
     ['fs_tool_gui.py'],
     pathex=[],
     binaries=[],
     datas=[("demo/" + name, ".") for name in SEEDS],
-    hiddenimports=[],
+    hiddenimports=collect_submodules('sqlglot'),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -12,13 +12,19 @@
 
 在「★待确认」和「缺词根」中填写后保存、关闭并再次加工。22-人工裁决.csv 和 23-补充词根.csv 保存在当前词库目录，更新时请保留。不要上传真实 FS、个人裁决、正式词库或生成的 SQL。
 
+## 外观与 AI 助手
+
+打开「设置 → 界面主题」选择浅色或深色，确定后立即生效并在本机记住选择。SQL 工作区和 AI 助手都支持独立复制代码块、查看处理过程、调整回答详略和思考强度。Enter 发送，Shift + Enter 换行。
+
+基础规则和 SQL 静态检查可离线使用。AI 功能需在设置中配置自己的 API Key，默认使用 DeepSeek。请求可能包含当前 SQL、关联的 FS、对话与本地知识库内容（包括 E:\知识库 和当前词库目录）。仅在有权向所选服务发送相关数据时使用。密钥和对话存放在本机用户目录，请勿分享配置或提交到仓库。公开包不含个人密钥或正式知识库。
+
 ## 源码运行
 
 需要 Python 3.15 和 PySide6。解压源码后在项目目录打开 PowerShell。
 
 ~~~powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install "openpyxl>=3.1.5" "PySide6-Essentials>=6.12.1"
+.\.venv\Scripts\python.exe -m pip install "sqlglot==28.10.1" "openpyxl>=3.1.5" "PySide6-Essentials>=6.12.1"
 .\.venv\Scripts\python.exe fs_tool_gui.py
 ~~~
 

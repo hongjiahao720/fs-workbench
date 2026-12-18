@@ -23,7 +23,7 @@ jobs:
           python-version: '3.15'
           allow-prereleases: true
       - name: Install dependencies
-        run: python -m pip install openpyxl==3.1.5 PySide6-Essentials==6.12.1 pyinstaller==6.22.3
+        run: python -m pip install openpyxl==3.1.5 PySide6-Essentials==6.12.1 pyinstaller==6.22.3 sqlglot==28.10.1
       - name: Check demo dictionary and workbench
         env:
           QT_QPA_PLATFORM: offscreen
@@ -34,7 +34,7 @@ jobs:
           assert fs_entity.ask_rule("书架类型")
           qt = fs_tool_gui.W.QApplication([])
           app = fs_tool_gui.ToolApp()
-          assert app.tabs.count() == 4
+          assert app.tabs.count() == 4 and app.pages.count() == 4
           qt.processEvents()
           app.close()
       - name: Build Windows app
@@ -55,4 +55,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$env:GITHUB_REF_NAME" dist/fs-workbench-windows.zip --verify-tag --title "FS 加工处理工具 $env:GITHUB_REF_NAME（Windows）" --notes "新版工作台支持文件搜索、多选、体检和命名结果筛选，以及 SQL 查找与缩放。下载 fs-workbench-windows.zip 并完整解压，双击 FS-Workbench.exe。仅含演示词库。正式使用前请配置本地 data 目录，详见 README。" --generate-notes
+          gh release create "$env:GITHUB_REF_NAME" dist/fs-workbench-windows.zip --verify-tag --title "FS 加工处理工具 $env:GITHUB_REF_NAME（Windows）" --notes "新增深色模式、SQL 工作区和 AI 助手。AI 功能需要自行配置 API Key，使用前请阅读 README 的数据发送说明。下载 fs-workbench-windows.zip 并完整解压，双击 FS-Workbench.exe。仅含演示词库。正式使用前请配置本地 data 目录，详见 README。" --generate-notes

@@ -32,6 +32,7 @@ from openpyxl.utils import get_column_letter
 from csv_utils import read_dict_rows
 import naming_v5 as N
 import fs_norm as FZ
+import fs_ai
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -221,14 +222,25 @@ def read_loop(path):
             # 只按「规范中文名」/「裁决英文名」判，别再要求两段都含。
             jc = next((i for i, h in enumerate(head) if "规范中文名" in h), None)
             je = next((i for i, h in enumerate(head) if "裁决英文名" in h), None)
-            if jc is not None or je is not None:
+            ja = next((i for i, h in enumerate(head) if "采用AI候选" in h), None)
+            jai = next((i for i, h in enumerate(head) if "AI候选英文名" in h), None)
+            jcn = next((i for i,h in enumerate(head) if "AI候选中文名" in h), None)
+            jac = next((i for i,h in enumerate(head) if "采用AI中文" in h), None)
+            if jc is not None or je is not None or ja is not None:
                 for r in rows[1:]:
-                    r = list(r) + [None] * 12
+                    r = list(r) + [None] * 16
                     key = s(r[jk])
                     if not key:
                         continue
                     cn = s(r[jc]) if jc is not None else ""
+                    if not cn and jac is not None and jcn is not None and s(r[jac]).upper()=="Y":
+                        cn = s(r[jcn])
                     en = s(r[je]).lower() if je is not None else ""
+                    if en and not re.fullmatch(r"[a-z][a-z0-9_]*", en):
+                        en = ""
+                    if (not en and ja is not None and jai is not None
+                            and s(r[ja]).upper() in ("Y", "是", "YES", "1")):
+                        en = s(r[jai]).lower()
                     if cn or en:
                         decisions[key] = {"cn": cn, "en": en}
     if SH_ROOT in wb.sheetnames:
@@ -446,7 +458,7 @@ def _fix_sem(name, sem):
     return "_".join(parts)
 
 
-def run(path, mode="new"):
+def run(path, mode="new", ai_flag=False):
     info = parse_fs(path)
     fields = info["fields"]
 
@@ -490,12 +502,23 @@ def run(path, mode="new"):
                 dk = dict(dk or {}, en=_m)
 
         name, source, blk = "", "★待确认", []
+        long_name, segments = "", ""
 
         if dk and dk.get("en"):
             # 你直接给了英文名：照抄，不再拿规则重算（Q4）
             name, source = dk["en"].lower(), "人工裁决"
+            if decision_key and decisions[decision_key].get("en") and len(name) > 40:
+                blk.append(("H列英文名 %s 共%d字符，请再缩短%d个字符" % (name, len(name), len(name)-40),
+                            "长度超限", "LEN:" + std_cn))
+                name, source = "", "★待确认"
         else:
             blk = list(FZ.blockers(std_cn, dtype, length))
+            if dk and dk.get("cn") and blk:
+                # 已确认的中文名可以保留原规则词，新增歧义、未知缩写和缺词根仍需确认。
+                original, _ = FZ.normalize(f["cn"])
+                answered = {key for _, _, key in FZ.blockers(original, dtype, length)
+                            if key.startswith("RULE:")}
+                blk = [b for b in blk if b[2] not in answered]
             r = N.suggest(std_cn, mode=mode)
             cand = (r["name"] or "").lower()
             sem, _ = FZ.infer_semantic(dtype, length)
@@ -514,7 +537,12 @@ def run(path, mode="new"):
             blk = FZ._dedupe(blk)
             # 只有「引擎提示」以外的都不要卡命名：体检类提示不影响英文名本身
             hard = [b for b in blk if b[1] != "体检"]
-            if not hard and cand:
+            if not hard and len(cand) > 40:
+                long_name = cand
+                segments = " / ".join("%s→%s" % (cn, en) for cn, en, _ in r.get("trace", []) if en)
+                blk.append(("规则候选 %s（%d字符，超出%d个）请复制M列到H列，缩短至40字符以内，词根见N列"
+                            % (cand, len(cand), len(cand) - 40), "长度超限", "LEN:" + std_cn))
+            elif not hard and cand:
                 name, source = cand, r["source"]
 
         # ★待确认只改中文名也要能永久生效。必须等规则重算完成、
@@ -556,6 +584,7 @@ def run(path, mode="new"):
             no=f["no"], cn=f["cn"], std_cn=std_cn, std_cell=std_cell,
             name=name, source=source, conf=conf,
             qtext="；".join(qs), blk=blk, cn_issues=cn_issues,
+            long_name=long_name, segments=segments,
             src=f["src"], srcf=f["srcf"], type=f["type"],
             dtype=dtype, length=length, xl_row=f["xl_row"],
             answered=bool(dk and (dk.get("cn") or dk.get("en"))),
@@ -569,6 +598,44 @@ def run(path, mode="new"):
     # （E2 缺名称、强金额词后缀不对）不卡命名，英文名已经写进 Sheet1 了，
     # 再列进来会变成「有英文名、问题却是空」的行，让人不知道该填什么。
     todo = [r for r in rows if [b for b in r["blk"] if b[1] != "体检"]]
+
+    # AI 只给「★待确认」里的字段出候选，写进单独两列，不自动采用。
+    # 用户在「采用AI候选」列填 Y，才会在下一轮当成裁决英文名用（并写进 22-人工裁决）。
+    ai_cache = fs_ai.load_cache() if ai_flag else {}
+    if ai_flag:
+        import hashlib
+        from fs_agent import documents
+        version = sorted((str(p),p.stat().st_mtime_ns) for p in documents())
+        version = hashlib.sha256(str((version,fs_ai.load_config()['model'])).encode()).hexdigest()
+    ai_items = []
+    for r in todo:
+        if not ai_flag:
+            break
+        key = repr((version,N.norm_cn(r["std_cn"]),r["dtype"],r["src"],r["srcf"],r["qtext"]))
+        r["cache_key"] = key
+        r["ai"] = ai_cache.get(key)
+        if not r.get("ai"):
+            ai_items.append({"no": r["no"], "cn": r["std_cn"], "dtype": r["dtype"],
+                             "src": r["src"], "srcf": r["srcf"], "question": r["qtext"]})
+    if ai_flag:
+        if ai_items and fs_ai.have_key():
+            try:
+                got = fs_ai.suggest_fields(ai_items)
+                stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                n_ai = 0
+                for r in todo:
+                    hit = got.get(str(r["no"]))
+                    if hit:
+                        rec = dict(hit, ts=stamp)
+                        ai_cache[r["cache_key"]] = rec
+                        r["ai"] = rec
+                        n_ai += 1
+                fs_ai.save_cache(ai_cache)
+                print("AI 候选：%d 个字段（只作参考，不自动采用）" % n_ai)
+            except Exception as exc:
+                print("AI 调用失败：%s" % exc)
+        elif ai_items:
+            print("未配置 AI API Key，跳过 AI 候选（右上角「设置」里填）")
 
     # ---- 直接写回 FS 原文件，不留副本（用户 2026-12-11 明确要求）。
     # 生成结果全部写在这一个文件里，回滚靠云盘的历史版本。
@@ -598,7 +665,9 @@ def run(path, mode="new"):
 
     put_sheet(wb, SH_TODO,
               ["序号", "FS 字段名称", "来源表", "来源字段", "数据类型", "问题",
-               "规范中文名（ITBP填写）", "裁决英文名（可选，指定固定英文时填）", "状态"],
+               "规范中文名（ITBP填写）", "裁决英文名（可选，指定固定英文时填）",
+               "AI候选英文名（参考）", "AI依据", "采用AI候选（填Y）", "状态",
+               "超长规则候选（复制到H列缩短）", "词根拆解（参考）","AI候选中文名（参考）","采用AI中文（填Y）"],
               [[r["no"], r["cn"], r["src"], r["srcf"],
                 "%s(%s)" % (r["dtype"], r["length"]) if r["dtype"] else "",
                 r["qtext"],
@@ -606,11 +675,15 @@ def run(path, mode="new"):
                  or decisions.get(r["std_cn"], {}).get("cn") or ""),
                 (decisions.get(r["cn"], {}).get("en")
                  or decisions.get(r["std_cn"], {}).get("en") or ""),
-                "已回答，下次运行生效" if r["answered"] else "等你回答"]
+                (r.get("ai") or {}).get("en", ""),
+                (r.get("ai") or {}).get("why", ""),
+                "",
+                "已有答复，仍需补充" if r["answered"] else "等你回答",
+                r["long_name"], r["segments"], (r.get("ai") or {}).get("cn",""), ""]
                for r in todo],
-              [5, 26, 20, 24, 12, 62, 26, 30, 20], edit_col=7)
+              [5, 26, 20, 24, 12, 62, 26, 30, 26, 40, 14, 22, 56, 64, 30, 15], edit_col=7)
     ws_todo = wb[SH_TODO]
-    for c in (8,):
+    for c in (8, 11, 16):
         for rr in range(2, len(todo) + 2):
             ws_todo.cell(row=rr, column=c).fill = EDIT_FILL
 
@@ -646,12 +719,20 @@ def run(path, mode="new"):
     if roots:
         print("读回你补的词根：%d 条" % len(roots))
     print("备份：已关闭（直接改原文件，不留副本）")
+    def _ai_text(r):
+        ai = r.get("ai") or {}
+        if ai.get("en"):
+            return "%s %s（%s）" % (ai.get("cn",""),ai["en"], ai.get("why") or "")
+        if ai.get("still_ask"):
+            return "AI 仍不确定：%s" % ai["still_ask"]
+        return ""
     return dict(path=path, n=len(rows), todo=len(todo),
                 filled=filled, roots=len(missing_roots), out_path=out_path,
                 details=[("已生成" if r["name"] else
                           "缺词根" if any(k.startswith("ROOT:") for _, _, k in r["blk"])
                           else "待确认", r["no"], r["cn"], r["name"],
-                          r["source"] if r["name"] else r["qtext"]) for r in rows])
+                          r["source"] if r["name"] else r["qtext"],
+                          _ai_text(r)) for r in rows])
 
 
 def main():

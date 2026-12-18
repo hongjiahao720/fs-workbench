@@ -1,6 +1,7 @@
 """工作台的样式、图标和只读结果控件。"""
 import re
 
+import fs_theme as theme
 from PySide6 import QtWidgets as W
 from PySide6.QtCore import Qt, QSize, QRect
 from PySide6.QtGui import QColor, QIcon, QPixmap, QPainter, QSyntaxHighlighter, QShortcut
@@ -86,7 +87,7 @@ def icon(key, color=INK):
 def label(text, size=14, color=INK, bold=False):
     w = W.QLabel(text)
     w.setTextFormat(Qt.PlainText)
-    w.setStyleSheet(f"font-size:{size}px;color:{color};font-weight:{600 if bold else 400};")
+    theme.style(w, f"font-size:{size}px;color:{color};font-weight:{600 if bold else 400};")
     return w
 
 
@@ -95,7 +96,8 @@ def button(text, callback=None, symbol=None, flat=False, color=INK):
     btn.setFlat(flat)
     btn.setCursor(Qt.PointingHandCursor)
     if symbol:
-        btn.setIcon(icon(symbol, color))
+        btn.theme_icon = lambda: icon(symbol, theme.color(color) if color!="white" else color)
+        btn.setIcon(btn.theme_icon())
         btn.setIconSize(QSize(18, 18))
     if callback:
         btn.clicked.connect(callback)
@@ -118,9 +120,9 @@ class StatusBadge(W.QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(index.data(Qt.BackgroundRole))
+        painter.setBrush(QColor(theme.color(index.data(Qt.BackgroundRole).color().name())))
         painter.drawRoundedRect(rect, 6, 6)
-        painter.setPen(index.data(Qt.ForegroundRole).color())
+        painter.setPen(QColor(theme.color(index.data(Qt.ForegroundRole).color().name())))
         painter.drawText(rect, Qt.AlignCenter, text)
         painter.restore()
 
@@ -138,7 +140,7 @@ class Results(W.QWidget):
         for key, color, bg in filters:
             btn = button(key, lambda _, k=key: self.select(k))
             btn.setCheckable(True)
-            btn.setStyleSheet(f"""
+            theme.style(btn, f"""
                 QPushButton {{background:{bg};color:{color};border:1px solid transparent;}}
                 QPushButton:checked, QPushButton:hover {{border:1px solid {color};}}
             """)
@@ -257,7 +259,7 @@ class SqlEditor(W.QPlainTextEdit):
     def wheelEvent(self, event):
         if event.modifiers() & Qt.ControlModifier:
             size = self.font().pixelSize() + (1 if event.angleDelta().y() > 0 else -1)
-            self.setStyleSheet(f"font-size:{max(10, min(30, size))}px;")
+            theme.style(self, f"font-size:{max(10, min(30, size))}px;")
             self.layout_numbers()
             event.accept()
         else:
@@ -301,7 +303,7 @@ class SqlPage(W.QWidget):
         self.note.setToolTip(hint)
         self.note.setMinimumWidth(0)
         self.note.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
-        self.note.setStyleSheet("color:#bf5210;" if "草稿" in hint else "color:#64748b;")
+        theme.style(self.note, "color:#bf5210;" if "草稿" in hint else "color:#64748b;")
         self.view.setPlaceholderText(hint)
         if self.view.toPlainText() != sql:
             self.view.setPlainText(sql)

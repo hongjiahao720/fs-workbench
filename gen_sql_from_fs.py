@@ -48,16 +48,61 @@ from fs_check import (
 
 
 
+_IDENT = r'[A-Za-z_][A-Za-z_0-9]*'
+_LITERAL = r"'[^'\\\r\n]*'"
+
+
+def string_expr(rule, source, alias_for):
+    """中文拼接按完整参数解析，单引号中的加号和逗号保留。"""
+    m = re.fullmatch(r'(分隔)?拼接\s*[:：]\s*(.+)', rule)
+    if m:
+        sep, body = m.groups()
+        token = rf"{_LITERAL}|(?:{_IDENT}\.)?{_IDENT}"
+        delim = r'[,，]' if sep else r'\+'
+        if not re.fullmatch(rf'(?:{token})(?:\s*{delim}\s*(?:{token}))+', body):
+            raise ValueError("拼接参数错误，示例：拼接：A.X+'-'+A.Y")
+        args = re.findall(token, body)
+        if sep and (not args[0].startswith("'") or len(args) < 3):
+            raise ValueError("分隔拼接需要单引号分隔符和至少两个参数")
+        parts = []
+        for arg in args:
+            if arg.startswith("'"):
+                parts.append(arg)
+            else:
+                table, _, col = arg.rpartition('.')
+                parts.append(alias_for(table) + '.' + col)
+        return ('CONCAT_WS' if sep else 'CONCAT') + '(' + ', '.join(parts) + ')'
+    forms = {'大写': 'upper({})', '转大写': 'upper({})', '小写': 'lower({})', '转小写': 'lower({})',
+             '去空格': 'trim({})', '去首尾空格': 'trim({})', '去左空格': 'ltrim({})',
+             '去右空格': 'rtrim({})', '去除所有空格': "replace({}, ' ', '')",
+             '去前导零': "regexp_replace({}, '^0+', '')"}
+    if rule in forms:
+        return forms[rule].format(source())
+    m = re.fullmatch(r'(?:截取|取)?([前后左右])([1-9]\d*)位', rule)
+    if m:
+        side, n = m.groups()
+        return f'substr({source()}, 1, {n})' if side in '前左' else f'substr({source()}, -{n})'
+    m = re.fullmatch(r'取?第([1-9]\d*)[到至-]([1-9]\d*)位', rule)
+    if m:
+        start, end = map(int, m.groups())
+        if end < start:
+            raise ValueError('截取结束位置不能小于开始位置')
+        return f'substr({source()}, {start}, {end-start+1})'
+    m = re.fullmatch(r'从第([1-9]\d*)位起取([1-9]\d*)位', rule)
+    if m:
+        return f'substr({source()}, {m[1]}, {m[2]})'
+    raise ValueError('无法识别计算逻辑或业务逻辑：' + rule)
+
+
 def resolve_field(f, ctx, report):
     """返回 (expr, kind, warn_msg or None)"""
-    tgt, calc, getway = f['tgt'], f['calc'], f['getway']
+    tgt, calc = f['tgt'], f['calc']
     src_table, src_col, on = f['src_table'], f['src_col'], f['on']
     # FS 里「计算逻辑」和「业务逻辑」两列常混用（前缀/日期格式多写在业务逻辑），合并检索
     rule = (calc + ' ' + f.get('biz', '')).strip()
     main_alias = ctx['main_alias']
     tbl2raw = ctx['tbl2raw']
     inst = ctx['inst']
-    sources = ctx['sources']
     side = field_side(f)
 
     # 1 系统字段
@@ -79,58 +124,55 @@ def resolve_field(f, ctx, report):
             return cols[0], 'sys', None
         return "concat_ws('^', %s)" % ', '.join(cols), 'sys', None
 
-    # 2 暂不处理
-    if '暂不处理' in getway:
-        report['skipped'].append('%s: FS 标「%s」→ 生成 \'\'' % (tgt, getway))
-        return "''", 'const', None
+    if f.get('_skip'):
+        return "''", 'skip', None
 
-    # 3 前缀 字母"C"+CPID（计算逻辑与业务逻辑两列都找）
-    m = re.search(r'字母\s*[""“”\'`]?\s*([A-Za-z])\s*[""“”\'`]?\s*\+\s*(\w+)', rule)
-    if m:
-        prefix, colname = m.group(1), m.group(2)
-        alias = _pick_alias(src_table, on, main_alias, tbl2raw, inst, report, tgt, side)
-        return "CONCAT('%s', %s.%s)" % (prefix, alias, colname), 'prefix', None
+    def alias_for(table=''):
+        key = table or src_table
+        if not key:
+            raise ValueError('缺来源表，请填写来源表或在拼接参数中写明别名')
+        return _pick_alias(key, on, main_alias, tbl2raw, inst, report, tgt, side)
 
-    # 4 日期格式
-    if re.search(r'YYYY-MM-DD\s*HH:?MM:?SS', rule, re.I):
-        alias = _pick_alias(src_table, on, main_alias, tbl2raw, inst, report, tgt, side)
-        return 'substr(%s.%s,1,19)' % (alias, src_col), 'date', None
-    if re.search(r'YYYY-MM-DD', rule, re.I):
-        alias = _pick_alias(src_table, on, main_alias, tbl2raw, inst, report, tgt, side)
-        return 'substr(%s.%s,1,10)' % (alias, src_col), 'date', None
+    def source():
+        if not src_col:
+            raise ValueError('缺来源字段，不能推断列名')
+        if not re.fullmatch(_IDENT, src_col):
+            raise ValueError('来源字段请填写单个字段名')
+        return alias_for() + '.' + src_col
 
-    # 5 枚举对应 0-待借调|1-借调中
-    if '对应' in rule and ('-' in rule or '=' in rule):
-        pairs = re.findall(r'(\d+)\s*[-=]\s*([^|｜,，、]+)', rule)
-        if pairs:
-            alias = _pick_alias(src_table or '', on, main_alias, tbl2raw, inst, report, tgt, side)
-            colname = src_col or 'reptype'
-            whens = ["WHEN %s.%s = %s THEN '%s'" % (alias, colname, k, v.strip()) for k, v in pairs]
-            # 搜索 CASE：CASE 后面不能跟操作数，否则和 WHEN 里的布尔条件冲突
+    try:
+        if not rule:
+            return source(), 'direct', None
+        m = re.fullmatch(r"""字母\s*["“”']?\s*([A-Za-z])\s*["“”']?\s*\+\s*(\w+)""", rule)
+        if m:
+            return "CONCAT('%s', %s.%s)" % (m[1], alias_for(), m[2]), 'prefix', None
+        m = re.fullmatch(r'(?:格式\s*[:：]\s*)?YYYY-MM-DD(\s*HH:?MM:?SS)?', rule, re.I)
+        if m:
+            return 'substr(%s,1,%d)' % (source(), 19 if m[1] else 10), 'date', None
+        m = re.fullmatch(r'(?:\w+的值进行)?对应\s*[:：]?\s*(.+)', rule)
+        if m:
+            col = source()
+            whens = []
+            for pair in re.split(r'[|｜,，、]', m[1]):
+                item = re.fullmatch(r'\s*(\d+)\s*[-=]\s*([^\'\\\r\n]+)', pair)
+                if not item or not item[2].strip():
+                    raise ValueError('枚举请完整填写，例如 对应：0-否|1-是')
+                whens.append("WHEN %s = %s THEN '%s'" % (col, item[1], item[2].strip()))
             return 'CASE\n         %s\n      END' % ('\n         '.join(whens)), 'case', None
-
-    # 6 计算逻辑里直接写了 SQL 片段
-    if calc and re.search(r'\b(SELECT|CASE\s+WHEN|COALESCE|IFNULL|ROW_NUMBER)\b', calc, re.I):
-        report['custom'].append('%s: 计算逻辑含 SQL 片段，已原样嵌入，需人工确认' % tgt)
-        return calc, 'custom', None
-
-    # 7 直接取 来源表.来源字段
-    if not src_col:
-        report['unresolved'].append('%s: FS 未给来源字段' % tgt)
-        return '★UNRESOLVED_' + tgt, 'unresolved', '缺来源字段'
-    alias = _pick_alias(src_table, on, main_alias, tbl2raw, inst, report, tgt, side)
-    return '%s.%s' % (alias, src_col), 'direct', None
+        if calc and re.match(r'^(?:SELECT\b|CASE\s+WHEN\b|(?:COALESCE|IFNULL|ROW_NUMBER)\s*\()', calc, re.I):
+            report['custom'].append('%s: SQL 片段需人工确认' % tgt)
+            return calc, 'custom', None
+        return string_expr(rule, source, alias_for), 'string', None
+    except ValueError as exc:
+        report['unresolved'].append('第%d行 %s: %s' % (f['row'], tgt, exc))
+        return '★UNRESOLVED_' + tgt, 'unresolved', str(exc)
 
 
 def _pick_alias(src_table, on, main_alias, tbl2raw, inst, report, tgt, side='main'):
     """按 来源表 + 关联关系 + side 定位具体别名实例"""
     raw = tbl2raw.get(norm(src_table))
     if raw is None:
-        # 来源表可能写的是中台表名（不含库前缀）
-        for k, v in tbl2raw.items():
-            if norm(src_table).endswith(k) or k.endswith(norm(src_table)):
-                raw = v
-                break
+        raw = next((v for v in tbl2raw.values() if norm(v) == norm(src_table)), None)
     if raw is None:
         report['unresolved'].append('%s: 来源表「%s」在数据来源表里找不到' % (tgt, src_table))
         return '★NOTABLE_' + norm(src_table)
@@ -184,6 +226,8 @@ def build_sql(ws_name, ovw, sources, fields, main_alias, joins, exprs, report, a
         comment = f['cn'] or SYS_CN.get(norm(f['tgt']), '')
         if f['note']:
             comment += '（%s）' % f['note']
+        if e['kind'] == 'skip':
+            comment += '（FS 标注暂不处理）'
         body = e['expr']
         segs = body.split('\n')
         pre = '' if first else ', '     # 逗号放行首，和手写风格一致
@@ -219,11 +263,13 @@ def build_sql(ws_name, ovw, sources, fields, main_alias, joins, exprs, report, a
         cols = COL_SELECT.get(j['alias'])
         if not cols:
             cols = auto_cols(j, fields, sources, main_alias)
-        lines.append('LEFT JOIN (SELECT %s FROM %s WHERE dt = %s) %s ON %s'
-                     % (cols, name, DT_VAR, j['alias'], j['on_text']))
+        dt_filter = ' WHERE dt = %s' % DT_VAR if fs_check._needs_dt(name) else ''
+        lines.append('LEFT JOIN (SELECT %s FROM %s%s) %s ON %s'
+                     % (cols, name, dt_filter, j['alias'], j['on_text']))
 
     lines.append('')
-    lines.append('WHERE %s.dt = %s' % (main_alias, DT_VAR))
+    if fs_check._needs_dt(main_name):
+        lines.append('WHERE %s.dt = %s' % (main_alias, DT_VAR))
     lines.append(';')
     return '\n'.join(lines)
 
@@ -263,9 +309,7 @@ def auto_cols(j, fields, sources, main_alias):
         if m:
             need.append(m.group(1))
     for f in fields:
-        e = f.get('_expr_alias')
-        if e == j['alias'] and f['src_col']:
-            need.append(f['src_col'])
+        need.extend(col for alias, col in f.get('_refs', []) if alias == j['alias'])
     seen, out = set(), []
     for c in need:
         k = norm(c)
@@ -343,6 +387,26 @@ def validate(sql, fields, joins, main_alias):
 
 # ---------------------------------------------------------------- main
 
+def translate_fields(fs):
+    fields, report, joins = fs['fields'], fs['report'], fs['joins']
+    main_alias, tbl2raw, inst = fs['main_alias'], fs['tbl2raw'], fs['inst']
+    ctx = {'main_alias': main_alias, 'tbl2raw': tbl2raw, 'inst': inst,
+           'fields': fields}
+    exprs = {}
+    for f in fields:
+        expr, kind, warn = resolve_field(f, ctx, report)
+        exprs[f['tgt']] = {'expr': expr, 'kind': kind}
+        code = re.sub(_LITERAL, '', expr)
+        f['_refs'] = re.findall(rf'\b({_IDENT})\.({_IDENT})\b', code)
+
+    check_prefix_siblings(fields, exprs, report)
+
+    # ---- 阶段二体检：口径层（翻译完才知道哪些字段落成了 ★ / 空串）
+    fs['issues'] += audit_fs_semantics(fields, exprs, report, joins)
+    fs['passed'], fs['score'] = fs_gate(fs['issues'], fs['threshold'])
+    return exprs
+
+
 def gen_one(fs_path, a, verbose=True, write_file=True):
     """单个 FS：体检 → 翻译 → 机械校验 → 写到 代码输出/<FS名>-开发sql.sql
 
@@ -371,7 +435,7 @@ def gen_one(fs_path, a, verbose=True, write_file=True):
 
     ovw, sources, fields = fs['ovw'], fs['sources'], fs['fields']
     report, issues = fs['report'], fs['issues']
-    main_alias, inst, tbl2raw = fs['main_alias'], fs['inst'], fs['tbl2raw']
+    main_alias = fs['main_alias']
     joins = fs['joins']
 
     if not fs['passed'] and not a.no_fs_gate:
@@ -398,20 +462,8 @@ def gen_one(fs_path, a, verbose=True, write_file=True):
         res['msg'] = '无法确定主表别名（关联关系列里没有可用的 ON 条件）'
         return finish(res)
 
-    ctx = {'main_alias': main_alias, 'tbl2raw': tbl2raw, 'inst': inst,
-           'sources': sources, 'fields': fields}
-    exprs = {}
-    for f in fields:
-        expr, kind, warn = resolve_field(f, ctx, report)
-        exprs[f['tgt']] = {'expr': expr, 'kind': kind}
-        m = re.match(r'([A-Za-z_][A-Za-z0-9_]*)\.', expr)
-        f['_expr_alias'] = m.group(1) if m else None
-
-    check_prefix_siblings(fields, exprs, report)
-
-    # ---- 阶段二体检：口径层（翻译完才知道哪些字段落成了 ★ / 空串）
-    issues += audit_fs_semantics(fields, exprs, report, joins)
-    passed, score = fs_gate(issues, a.fs_threshold)
+    exprs = translate_fields(fs)
+    passed, score = fs['passed'], fs['score']
     if verbose:
         print_fs_audit(issues, score, a.fs_threshold, ws.title, fs_path)
 
@@ -426,6 +478,8 @@ def gen_one(fs_path, a, verbose=True, write_file=True):
     errs = validate(sql, fields, joins, main_alias)
     # 体检报告落到文件末尾：评审/上线前能看到 FS 还有哪些坑，不必翻控制台
     sql += '\n' + '\n'.join(audit_footer(issues, score, a.fs_threshold, ws.title))
+    if report['skipped']:
+        sql += '\n-- 已忽略 %d 个字段，未取值：%s' % (len(report['skipped']), '、'.join(report['skipped']))
     soft = bool(report['prefix_risk']) or not passed
     res['sql'] = sql
 
