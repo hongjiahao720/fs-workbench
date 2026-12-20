@@ -30,7 +30,7 @@ def ddl(names,partition=True):
 
 
 def args(sql,definition,*changes):
-    return sql,definition,'hive',MODEL,MODEL,changes
+    return sql,definition,'hive',MODEL,changes
 
 
 def apply(sql,definition,*changes):
@@ -192,6 +192,92 @@ class PatchTests(unittest.TestCase):
         sql = HEAD+'a.id'+TAIL
         self.assertEqual(patch.review(*args(sql,ddl('id'),manual)),{'manual':'人工核对'})
         self.assertRaises(ValueError,apply,sql,ddl('id'),manual)
+
+
+class CurrentModelTests(unittest.TestCase):
+    def compare(self,sql,fields,definition=''):
+        model = Model(Path('current.xlsx'),'v1','dwd_demo',fields,[])
+        changes = patch.compare_current(sql,definition,'hive',model)
+        self.assertEqual(len(changes),len({c.key for c in changes}))
+        return changes,(sql,definition,'hive',model,changes)
+
+    def test_update_from_projection(self):
+        sql = HEAD+'a.id, a.code'+TAIL
+        fields = [EDIT.new,dict(field('id'),pk='Y'),ADD.new]
+        definition = ddl('id amount code')
+        changes,values = self.compare(sql,fields,definition)
+        self.assertEqual([c.kind for c in changes],['新增','修改'])
+        self.assertIsNone(changes[0].old)
+        self.assertEqual(changes[1].old,dict(tgt='code',physical='ods.ods_sample',alias='a',src_col='code'))
+        self.assertEqual(patch.review(*values),{})
+        candidate,_ = patch.build(*values,{c.key for c in changes})
+        self.assertEqual(candidate,HEAD+'a.id, a.amt AS amount, a.new_code AS code'+TAIL)
+        self.assertEqual(self.compare(candidate,fields,definition)[0],[])
+
+    def test_marked_same_source_keeps_sql_evidence(self):
+        sql = HEAD+'a.code AS account_code'+TAIL
+        marked = dict(field('account_code','code'),marks=['字体色 #0070C0'],row=12)
+        changes,values = self.compare(sql,[marked],ddl('account_code'))
+        item, = changes
+        self.assertTrue(item.manual)
+        self.assertEqual(item.kind,'待核对')
+        self.assertEqual(item.old,dict(tgt='account_code',src_col='code',physical='ods.ods_sample',alias='a'))
+        self.assertIn('来源一致，请核实标记意图',item.reason)
+        self.assertIn(item.key,patch.review(*values))
+
+    def test_sql_only_and_possible_rename(self):
+        sql = HEAD+'a.id, a.title, a.unused, current_timestamp AS ins_dt, a.id AS intgraid'+TAIL
+        changes,values = self.compare(sql,[field('id'),RENAME.new])
+        self.assertEqual({c.old['tgt'] for c in changes if c.old},{'title','unused'})
+        self.assertTrue(all(c.manual for c in changes))
+        self.assertIn('改名',next(c.reason for c in changes if c.new))
+        for c in changes:
+            self.assertRaises(ValueError,patch.preview,*values,{c.key})
+
+    def test_ddl_optional_for_preview(self):
+        changes,values = self.compare(HEAD+'a.id'+TAIL,[field('id'),ADD.new])
+        self.assertEqual([c.kind for c in changes],['新增'])
+        picks = {changes[0].key}
+        text,_,errors = patch.preview(*values,picks)
+        self.assertIn('a.amt AS amount',text)
+        self.assertTrue(errors)
+        self.assertRaises(ValueError,patch.build,*values,picks)
+
+    def test_ddl_order_only(self):
+        fields = [field('id'),field('code')]
+        sql = HEAD+'a.code, a.id'+TAIL
+        self.assertEqual(self.compare(sql,fields,ddl('code id'))[0],[])
+        changes,values = self.compare(sql,fields,ddl('id code'))
+        self.assertEqual([c.kind for c in changes],['调序','调序'])
+        self.assertEqual(patch.build(*values,{c.key for c in changes})[0],HEAD+'a.id, a.code'+TAIL)
+
+    def test_ambiguous_output_and_complex_expressions(self):
+        for projection in ('a.code, a.code','max(a.code) AS code','a.*','upper(a.code) AS code',
+                           'distinct a.code','row_number() over(order by a.code) AS code'):
+            with self.subTest(projection=projection):
+                changes,_ = self.compare(HEAD+projection+TAIL,[EDIT.new])
+                self.assertTrue(changes)
+                self.assertTrue(all(c.manual for c in changes))
+
+    def test_ambiguous_model_or_unverified_logic(self):
+        for fields in ([field(''),field('')],[field('code'),field('CODE')],[dict(EDIT.new,biz='测试')],
+                       [dict(EDIT.new,pk='Y')],[dict(field('code'),calc='测试')],[field('code','id','other')]):
+            changes,_ = self.compare(HEAD+'a.code'+TAIL,fields)
+            self.assertTrue(changes)
+            self.assertTrue(all(c.manual for c in changes))
+
+    def test_different_branches(self):
+        sql = HEAD+'a.code'+TAIL[:-1]+' UNION ALL SELECT a.other AS code'+TAIL
+        changes,_ = self.compare(sql,[EDIT.new])
+        self.assertEqual(len(changes),1)
+        self.assertTrue(changes[0].manual)
+        self.assertIn('分支',changes[0].reason)
+
+    def test_duplicate_source_roles(self):
+        sql = (HEAD+'a.code'+TAIL).replace(' WHERE',' LEFT JOIN ods.ods_sample b ON a.id=b.id WHERE')
+        changes,_ = self.compare(sql,[EDIT.new,ADD.new])
+        self.assertEqual(len(changes),2)
+        self.assertTrue(all(c.manual for c in changes))
 
 
 if __name__=='__main__':

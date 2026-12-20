@@ -1,11 +1,13 @@
-"""R5 工作簿比较回归，仅使用临时生成的模拟数据。"""
+"""R5 单份 FS 解析回归，仅使用临时生成的模拟数据。"""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
 import openpyxl
+from openpyxl.comments import Comment
+from openpyxl.styles import Font, PatternFill
 
-from fs_delta import compare, read_model
+from fs_delta import Change, _risk, mark_changes, read_model
 
 
 ID = ['编号','item_id','ITEM','id','Y','STRING']
@@ -41,13 +43,6 @@ class DeltaTests(unittest.TestCase):
         book.close()
         return path
 
-    def changes(self,old,new,**edits):
-        a = read_model(self.workbook('old.xlsx',old))
-        b = read_model(self.workbook('new.xlsx',new,**edits))
-        changes = compare(a,b)
-        self.assertEqual(len(set(c.key for c in changes)),len(changes))
-        return changes
-
     def test_snapshot_is_read_only(self):
         path = self.workbook('sample.xlsx',[ID,NAME,CODE])
         original = path.read_bytes()
@@ -57,65 +52,32 @@ class DeltaTests(unittest.TestCase):
         self.assertEqual(a.fields[1]['physical'],'ods_item_df')
         self.assertEqual(a.fields[2]['alias'],'A')
         self.assertEqual(a.fields[0]['dtype'],'STRING')
-        self.assertEqual(compare(a,read_model(path)),[])
+        self.assertEqual(a,read_model(path))
         self.assertEqual(original,path.read_bytes())
         self.workbook('sample.xlsx',[ID,NAME])
         self.assertNotEqual(a.version,read_model(path).version)
 
-    def test_direct_changes_and_rename(self):
-        rows = [ID,NAME,CODE]
-        for addr,value,kind in [('E10','name_text','修改'),('C10','label','改名')]:
-            with self.subTest(addr=addr):
-                change, = self.changes(rows,rows,**{addr:value})
-                self.assertEqual(change.kind,kind)
-                self.assertIn(value,change.reason)
-                self.assertFalse(change.manual)
-        changes = self.changes([NAME,CODE],[ID,NAME])
-        self.assertEqual([c.kind for c in changes],['新增','删除'])
-        self.assertTrue(changes[0].manual)
-        self.assertFalse(changes[1].manual)
+    def test_field_metadata(self):
+        model = read_model(self.workbook('current.xlsx',[NAME],G9='DECIMAL',F9='Y',L9=16,M9=2,
+                                         H9='round(A.amount,2)',J9='保留两位小数'))
+        f = model.fields[0]
+        self.assertEqual((f['dtype'],f['length'],f['scale']),('DECIMAL','16','2'))
+        self.assertEqual((f['calc'],f['biz']),('round(A.amount,2)','保留两位小数'))
+        self.assertIn('主键',_risk(f))
 
-    def test_reorder_only_relative_to_retained_columns(self):
-        changes = self.changes([ID,NAME,CODE],[ID,CODE,NAME])
-        self.assertEqual([c.kind for c in changes],['调序','调序'])
-        self.assertTrue(all(not c.manual and 'DDL' in c.reason for c in changes))
-        change, = self.changes([ID,NAME],[CODE,ID,NAME])
-        self.assertEqual(change.kind,'新增')
+    def test_model_notes(self):
+        model = read_model(self.workbook('current.xlsx',[NAME],I9='A.id=B.id'))
+        notes = '\n'.join(model.notes)
+        for value in ('ods_item_df',"A.is_valid='1'",'A.id=B.id'):
+            self.assertIn(value,notes)
 
-    def test_manual_metadata(self):
-        for addr,value in [('G9','DOUBLE'),('F9','Y'),('H9','upper(A.name)'),
-                           ('J9','忽略大小写'),('L9',16),('M9',2)]:
-            with self.subTest(addr=addr):
-                change, = self.changes([NAME],[NAME],**{addr:value})
-                self.assertTrue(change.manual)
-                self.assertIn(str(value),change.reason)
-
-    def test_global_review(self):
-        changes = self.changes([NAME],[NAME],D3='ods_item_v2_df',E3=None,I9='A.id=B.id')
-        review = changes[0]
-        self.assertIsNone(review.old)
-        self.assertIsNone(review.new)
-        self.assertTrue(review.manual)
-        for value in ('ods_item_df','ods_item_v2_df',"A.is_valid='1'",'A.id=B.id'):
-            self.assertIn(value,review.reason)
-
-    def test_uncertain_changes_never_delete(self):
-        for edits in [dict(C10=None),dict(C10='ITEM_ID'),dict(C10='new_name',E10='new_col'),
-                      dict(C10='new_name',B10='新名称')]:
-            with self.subTest(edits=edits):
-                changes = self.changes([ID,NAME],[ID,NAME],**edits)
-                self.assertTrue(changes)
-                self.assertTrue(all(c.kind=='待核对' and c.manual for c in changes))
-
-    def test_reject_incomplete_or_different_model(self):
-        with self.assertRaisesRegex(ValueError,'目标表不一致'):
-            self.changes([ID],[ID],B6='dwd_another_df')
+    def test_reject_incomplete_or_ambiguous_model(self):
         with self.assertRaisesRegex(ValueError,'空行'):
-            self.changes([ID,NAME],[ID,[],NAME])
+            read_model(self.workbook('gap.xlsx',[ID,[],NAME]))
         with self.assertRaisesRegex(ValueError,'多个目标表'):
-            self.changes([ID],[ID],B7='dwd_other_df')
+            read_model(self.workbook('models.xlsx',[ID],B7='dwd_other_df'))
         with self.assertRaisesRegex(ValueError,'重复出现明细表头'):
-            self.changes([ID],[ID,NAME],A10='序号',B10='字段名称',C10='英文名称')
+            read_model(self.workbook('header.xlsx',[ID,NAME],A10='序号',B10='字段名称',C10='英文名称'))
 
     def test_workbook_with_multiple_model_sheets(self):
         path = self.workbook('multi.xlsx',[ID,NAME])
@@ -129,16 +91,82 @@ class DeltaTests(unittest.TestCase):
     def test_duplicate_source_is_not_a_direct_mapping(self):
         rows = [ID,NAME]
         edits = dict(A4='DEMO',B4='ITEM',C4='B',D4='ods_item_extra_df',E10='new_name')
-        changes = self.changes(rows,rows,**edits)
-        self.assertTrue(all(c.manual for c in changes))
-        self.assertIn('来源无法唯一定位',changes[-1].reason)
+        model = read_model(self.workbook('ambiguous.xlsx',rows,**edits))
+        self.assertIn('来源无法唯一定位',_risk(model.fields[1]))
 
     def test_self_join_needs_exact_sql_alias(self):
         edits = dict(A4='DEMO',B4='ITEM',C4='B',D4='ods_item_df',D10='B')
-        changes = self.changes([CODE],[CODE,NAME],**edits)
-        field = changes[-1].new
+        field = read_model(self.workbook('join.xlsx',[CODE,NAME],**edits)).fields[1]
         self.assertTrue(field['self_join'])
         self.assertEqual(field['alias'],'B')
+
+    def marked_model(self):
+        path = self.workbook('current.xlsx',[ID,NAME,CODE],N8='备注',N10='核对口径')
+        book = openpyxl.load_workbook(path)
+        ws = book.active
+        ws['B10'].fill = PatternFill('solid',fgColor='FFFF00')
+        ws['C10'].font = Font(color='FF0000',strike=True)
+        ws['D10'].comment = Comment('开发核实\n来源字段','ITBP')
+        ws['B11'].font = Font(color='0070C0')
+        book.save(path)
+        book.close()
+        original = path.read_bytes()
+        model = read_model(path)
+        self.assertEqual(original,path.read_bytes())
+        return model
+
+    def test_marks_without_sql(self):
+        current = self.marked_model()
+        self.assertEqual(current.fields[0]['marks'],[])
+        self.assertCountEqual(current.fields[1]['marks'],[
+            '填充 #FFFF00','字体色 #FF0000','批注 D10 · 开发核实 来源字段','删除线','备注 · 核对口径'])
+        pending = mark_changes(current,[])
+        self.assertEqual([c.new['row'] for c in pending],[10,11])
+        self.assertTrue(all(c.manual and c.kind=='待核对' for c in pending))
+        self.assertIn('字体色 #0070C0',pending[1].new['marks'])
+        self.assertIn('核对 FS 标记',pending[1].reason)
+
+    def test_marks_merge_with_sql_changes(self):
+        current = self.marked_model()
+        original = [Change(str(f['row']),'修改',None,f,'来源字段有差异',False)
+                    for f in current.fields]
+        merged = mark_changes(current,original)
+        self.assertEqual([c.key for c in merged],['10','11','9'])
+        self.assertEqual([c.manual for c in merged],[True,False,False])
+        self.assertIn('来源字段有差异',merged[0].reason)
+        self.assertIn('删除线',merged[0].reason)
+        self.assertFalse(original[1].manual)
+
+    def test_marks_preserve_missing_and_duplicate_names(self):
+        model = read_model(self.workbook('empty.xlsx',[ID,NAME,CODE],C9=None,C10='ITEM_CODE'))
+        changes = mark_changes(model,[])
+        self.assertEqual([c.new['row'] for c in changes],[9,10,11])
+        self.assertTrue(all(c.manual and '英文名' in c.reason for c in changes))
+
+    def test_comments_outside_data_columns(self):
+        path = self.workbook('wide.xlsx',[ID,NAME,CODE])
+        book = openpyxl.load_workbook(path)
+        ws = book.active
+        ws['AZ10'].comment = Comment('请核实','ITBP')
+        ws['CZ11'].fill = PatternFill('solid',fgColor='FFFF00')
+        book.save(path)
+        book.close()
+        pending, = mark_changes(read_model(path),[])
+        self.assertEqual(pending.new['marks'],['批注 AZ10 · 请核实'])
+
+    def test_ignore_template_styles(self):
+        path = self.workbook('template.xlsx',[ID,NAME,CODE,['版本','version','ITEM','version']])
+        book = openpyxl.load_workbook(path)
+        ws = book.active
+        for row in range(9,13):
+            ws.cell(row,1).fill = PatternFill('solid',fgColor='B0C4DE')
+            ws.cell(row,2).font = Font(color='112233')
+            if row%2:
+                ws.cell(row,3).fill = PatternFill('solid',fgColor='E0EEEE')
+        ws['D10'].font = Font(color='000000')
+        book.save(path)
+        book.close()
+        self.assertEqual(mark_changes(read_model(path),[]),[])
 
 
 if __name__ == '__main__':

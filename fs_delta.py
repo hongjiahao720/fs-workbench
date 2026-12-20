@@ -1,6 +1,6 @@
-"""只读比较两版 FS。明细行序用于提示，SQL 写入顺序以目标 DDL 为准。"""
+"""只读提取当前 FS 的字段、规则和标记。SQL 写入顺序以目标 DDL 为准。"""
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -28,6 +28,63 @@ class Change:
     new: dict | None
     reason: str
     manual: bool
+
+
+def _color(color):
+    """只读显式色值，忽略自动色和普通黑白，不推断颜色的业务含义。"""
+    if not color or color.type=='auto':
+        return ''
+    if color.type=='rgb':
+        code = color.rgb[-6:].upper()
+        if not color.tint and code in ('000000','FFFFFF'):
+            return ''
+        label = '#'+code
+    elif color.type=='indexed':
+        if color.indexed in (0,1,8,9,64,65):
+            return ''
+        label = f'索引 {color.indexed}'
+    else:
+        if color.theme in (0,1) and not color.tint:
+            return ''
+        label = f'主题 {color.theme}'
+    return label + (f' {color.tint:+.2f}' if color.tint else '')
+
+
+def _marks(ws,fields,columns):
+    """同列的通用配色、交替底纹属于模板。批注、备注和删除线始终保留。"""
+    def short(value):
+        text = ' '.join(value.split())
+        return text[:80]+'…' if len(text)>80 else text
+
+    for f in fields:
+        f['marks'] = ['备注 · '+short(f['note'])] if f['note'] else []
+    for col in sorted(columns):
+        styles = defaultdict(list)
+        for i,f in enumerate(fields):
+            cell = ws.cell(f['row'],col)
+            marks = f['marks']
+            if cell.comment:
+                marks.append(f'批注 {cell.coordinate} · {short(cell.comment.text)}')
+            if not cell.has_style:
+                continue
+            if cell.font.strike and '删除线' not in marks:
+                marks.append('删除线')
+            fill = cell.fill
+            if getattr(fill,'patternType',None):
+                value = _color(fill.fgColor)
+                if value:
+                    styles['填充 '+value].append(i)
+            value = _color(cell.font.color)
+            if value:
+                styles['字体色 '+value].append(i)
+        for label,indices in styles.items():
+            if len(fields)>1 and len(indices)*2>len(fields):
+                continue
+            if len(indices)>=2 and indices==list(range(indices[0]%2,len(fields),2)):
+                continue
+            for i in indices:
+                if label not in fields[i]['marks']:
+                    fields[i]['marks'].append(label)
 
 
 def _sources(sources, overview, fields):
@@ -80,31 +137,68 @@ def read_model(path):
             seq = fs.s(ws.cell(i,overview_header['序号']).value)
             if name and (seq.isdigit() or name.lower()==overview['table'].lower()
                          or re.fullmatch(r'(?:dwd|dws|ads|dim)_[a-z0-9_]+',name,re.I)):
-                raise ValueError('模型概述存在多个目标表，请拆分后比较')
-        for i in range(fields[-1]['row']+1,ws.max_row+1):
-            seq = fs.s(ws.cell(i,header['序号']).value)
+                raise ValueError('模型概述存在多个目标表，请拆分后再核对')
+        # 只查已载入的单元格，避免空白尾行或超宽模板膨胀；表头外的批注仍需保留。
+        columns = set(header.values())
+        for (i,c),cell in ws._cells.items():
+            if cell.comment and fields[0]['row']<=i<=fields[-1]['row']:
+                columns.add(c)
+            if i<=fields[-1]['row'] or c!=header['序号']:
+                continue
+            seq = fs.s(cell.value)
             if seq=='序号' or seq.isdigit():
                 raise ValueError(f'第 {i} 行疑似另一模型或明细被空行截断，请核对')
         for f in fields:
             row = f['row']
             if f['seq']=='序号':
-                raise ValueError(f'第 {row} 行重复出现明细表头，请拆分后比较')
+                raise ValueError(f'第 {row} 行重复出现明细表头，请拆分后再核对')
             vals = {c:fs.s(ws.cell(row,c).value) for c in header.values()}
             f.update(dtype=fs.get(vals,header,'数据类型','字段类型'),
                      length=fs.get(vals,header,'字段长度','数据长度','长度'),
                      scale=fs.get(vals,header,'小数点','小数位数','小数位'),
                      required=fs.get(vals,header,'非空','是否非空'))
+        _marks(ws,fields,columns)
         notes = _sources(sources,overview,fields)
         return Model(path,sha256(raw).hexdigest(),overview['table'],fields,notes)
     finally:
         book.close()
 
 
-_LABELS = dict(cn='中文名',src_table='来源表',physical='中台表',alias='别名',src_col='来源字段',
-               dtype='数据类型',length='长度',scale='小数位',required='非空',pk='主键',
-               getway='获取方式',calc='计算逻辑',biz='业务逻辑',on='关联关系',
-               filters='过滤条件',note='备注')
 _IDENT = re.compile(r'[a-zA-Z_][a-zA-Z_0-9]*')
+
+
+def mark_changes(current,changes):
+    """按 FS 行合并标记与 SQL 差异。标记仅作核对依据，不能据此自动增删。"""
+    names = Counter(f['tgt'].lower() for f in current.fields)
+    pending = {}
+    for f in current.fields:
+        marks = f.get('marks',[])
+        reasons = []
+        invalid = not _IDENT.fullmatch(f['tgt']) or names[f['tgt'].lower()]>1
+        if invalid:
+            reasons.append('英文名为空、无效或重复，请核对命名')
+        if '删除线' in marks:
+            reasons.append('字段有删除线，请人工确认是否保留')
+        if marks or reasons:
+            pending[f['row']] = (f,'。'.join(reasons))
+
+    result = []
+    seen = set()
+    for change in changes:
+        row = (change.new or {}).get('row')
+        if row not in pending:
+            result.append(change)
+            continue
+        seen.add(row)
+        f,reason = pending[row]
+        extra = reason if reason and ('删除线' in reason or not change.manual) else ''
+        result.append(replace(change,new=f,reason='\n'.join(filter(None,[extra,change.reason])),
+                              manual=change.manual or bool(reason)))
+    for row,(f,reason) in pending.items():
+        if row not in seen:
+            reason = reason or '请核对 FS 标记的具体要求，仅凭标记无法确定 SQL 改动'
+            result.append(Change(f'mark:{row}','待核对',None,f,reason,True))
+    return sorted(result,key=lambda c:not (c.new or {}).get('marks'))
 
 
 def _risk(f):
@@ -117,90 +211,3 @@ def _risk(f):
     if not f['physical'] or not f['alias'] or not _IDENT.fullmatch(f['src_col']):
         return '来源无法唯一定位'
     return ''
-
-
-def _signature(f):
-    return tuple(f[k].lower() for k in ('cn','physical','alias','src_col'))
-
-
-def compare(old,new):
-    if not old.table or old.table.lower()!=new.table.lower():
-        raise ValueError(f'目标表不一致，旧版 {old.table}，新版 {new.table}。请核对模型')
-    result = []
-    def add(kind,a,b,reason,manual=False):
-        key = f'{kind}:{a["row"] if a else "-"}:{b["row"] if b else "-"}'
-        result.append(Change(key,kind,a,b,reason,manual))
-
-    before,after = Counter(old.notes),Counter(new.notes)
-    if before!=after:
-        lines = ['移除 · '+v for v in (before-after).elements()]
-        lines.extend('新增 · '+v for v in (after-before).elements())
-        add('待核对',None,None,'\n'.join(lines),True)
-
-    counts = [Counter(f['tgt'].lower() for f in rows) for rows in (old.fields,new.fields)]
-    ambiguous = {name for c in counts for name,n in c.items() if n>1 or not _IDENT.fullmatch(name)}
-    def index(fields,side):
-        valid = {}
-        for f in fields:
-            name = f['tgt'].lower()
-            if name in ambiguous:
-                add('待核对',f if side=='旧' else None,f if side=='新' else None,
-                    f'{side}版第 {f["row"]} 行 · 英文名为空、无效或重复，不能自动匹配',True)
-            else:
-                valid[name] = f
-        return valid
-
-    left,right = index(old.fields,'旧'),index(new.fields,'新')
-    # 只有中文名、表和来源字段完全一致且两版均唯一，才识别为改名。
-    signs = [Counter(map(_signature,rows)) for rows in (old.fields,new.fields)]
-    candidates = {_signature(f):name for name,f in left.items() if name not in right}
-    pairs = {}
-    for name,f in right.items():
-        if name in left:
-            pairs[name] = name
-        else:
-            sig = _signature(f)
-            if all(sig) and sig in candidates and all(c[sig]==1 for c in signs):
-                pairs[name] = candidates[sig]
-    retained = set(pairs.values())
-    ranks = {k:i for i,k in enumerate(k for k in left if k in retained)}
-    new_order = {v:i for i,v in enumerate(pairs.values())}
-
-    def identities(fields):
-        return ({f['cn'] for f in fields if f['cn']},
-                {_signature(f)[1:] for f in fields if f['src_col']})
-
-    def unmatched(f,added,others):
-        names,sources = others
-        doubt = bool(ambiguous or f['cn'] in names or _signature(f)[1:] in sources)
-        risk = '新旧字段无法唯一匹配，请排除改名或漏填' if doubt else _risk(f)
-        kind = '待核对' if doubt else '新增' if added else '删除'
-        reason = risk or ('仅新版存在，核对目标列位' if added else '仅旧版存在，确认目标 DDL 已移除该列')
-        add(kind,None if added else f,f if added else None,reason,bool(risk))
-
-    removed = [f for k,f in left.items() if k not in retained]
-    removed_ids = identities(removed)
-    added_ids = identities([f for k,f in right.items() if k not in pairs])
-    for name,b in right.items():
-        if name not in pairs:
-            unmatched(b,True,removed_ids)
-            continue
-        prev = pairs[name]
-        a = left[prev]
-        keys = [key for key in _LABELS if a.get(key)!=b.get(key)]
-        changes = [f'{_LABELS[k]} {a.get(k) or "—"} → {b.get(k) or "—"}' for k in keys]
-        if name!=prev:
-            changes.insert(0,f'英文名 {a["tgt"]} → {b["tgt"]}')
-        if ranks[prev]!=new_order[prev]:
-            changes.append(f'相对顺序变化，FS 序号 {a["seq"]} → {b["seq"]}。以目标 DDL 为准')
-        if not changes:
-            continue
-        kind = '改名' if name!=prev else '修改' if keys else '调序'
-        risk = _risk(a) or _risk(b)
-        if risk:
-            changes.append(risk)
-        manual = bool(risk or set(keys)-{'src_table','physical','alias','src_col'})
-        add(kind,a,b,'；'.join(changes),manual)
-    for a in removed:
-        unmatched(a,False,added_ids)
-    return result

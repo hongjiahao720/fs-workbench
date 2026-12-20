@@ -282,7 +282,7 @@ class Studio(W.QWidget,AgentPanel):
         self.results.hide()
         foot.addWidget(self.results_toggle)
         self.revision_btn = button('存量改造',lambda:host.open_revision(),'grid',True)
-        self.revision_btn.setToolTip('对比新旧 FS，逐项确认当前脚本的字段变化')
+        self.revision_btn.setToolTip('用当前 FS 核对中台 SQL，逐项确认字段变化')
         foot.addWidget(self.revision_btn)
         foot.addWidget(button('粘贴验证结果',lambda:self.show_result(6),flat=True))
         self.summary = label('离线静态检查',12,MUTED)

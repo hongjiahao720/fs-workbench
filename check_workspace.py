@@ -42,9 +42,13 @@ def check(local):
                 raise RuntimeError("FS 界面或资料目录校验失败")
             window.pages.setCurrentWidget(window.studio)
             app.processEvents()
-            if not window.studio.revision_btn.isVisible() or not issubclass(RevisionDialog, gui.W.QDialog):
+            if not window.studio.revision_btn.isVisible():
                 raise RuntimeError("SQL 工作区缺少存量改造入口")
-            print("PASS · 四个页面、三种模式、存量改造双入口、实体与规则加载正常")
+            dialog = RevisionDialog(window)
+            if len(dialog.inputs)!=3 or dialog.apply_btn.isEnabled() or not dialog.paste_ddl.isEnabled():
+                raise RuntimeError("单份 FS 与 SQL 核对界面初始化失败")
+            dialog.reject()
+            print("PASS · 四个页面、三种模式、单份 FS 与中台 SQL 核对、实体与规则加载正常")
             print("资料模式 · "+("本机指定目录" if local else "临时演示环境"))
             if local:
                 print("知识库目录", kb)

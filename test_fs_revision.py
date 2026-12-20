@@ -28,7 +28,7 @@ CREATE TABLE ods.ods_cust_df (
 ) PARTITIONED BY (dt STRING);"""
 
 
-def workbook(path,new):
+def workbook(path):
     book=openpyxl.Workbook()
     sheet=book.active
     sheet.title='示例明细'
@@ -41,9 +41,10 @@ def workbook(path,new):
     sheet.append(['模型逻辑详情'])
     sheet.append(['序号','字段名称','英文名称','主键','来源表','来源字段','数据类型'])
     sheet.append([1,'编号','account_id','Y','CUST','id','STRING'])
-    sheet.append([2,'名称','account_name','','CUST','new_name' if new else 'name','STRING'])
-    if new:
-        sheet.append([3,'区域','region','','CUST','region','STRING'])
+    sheet.append([2,'名称','account_name','','CUST','new_name','STRING'])
+    sheet['F10'].fill=openpyxl.styles.PatternFill('solid',fgColor='FFFF00')
+    sheet['F10'].comment=openpyxl.comments.Comment('改用新的名称列','ITBP')
+    sheet.append([3,'区域','region','','CUST','region','STRING'])
     book.save(path)
     book.close()
 
@@ -72,11 +73,9 @@ class RevisionTests(unittest.TestCase):
         self.addCleanup(self.w.hide)
         self.sql=self.root/'示例.sql'
         self.sql.write_text(SQL,'utf8')
-        self.old=self.root/'客户明细_旧.xlsx'
-        self.new=self.root/'客户明细_新.xlsx'
-        workbook(self.old,False)
-        workbook(self.new,True)
-        self.files=[self.old,self.new,self.sql]
+        self.fs=self.root/'客户明细.xlsx'
+        workbook(self.fs)
+        self.files=[self.fs,self.sql]
         self.original=[p.read_bytes() for p in self.files]
         self.s=self.w.studio
         self.s.open_paths([self.sql])
@@ -85,9 +84,7 @@ class RevisionTests(unittest.TestCase):
 
     def dialog(self):
         from fs_revision import RevisionDialog
-        d=RevisionDialog(self.w,self.new,self.doc)
-        d.files[0]=self.old
-        d.compare()
+        d=RevisionDialog(self.w,self.fs,self.doc)
         self.addCleanup(d.hide)
         self.assertEqual(sorted(c.kind for c in d.changes),['修改','新增'],d.note.text())
         return d
@@ -165,7 +162,7 @@ class RevisionTests(unittest.TestCase):
         path.write_text(DDL,'utf8')
         d=self.dialog()
         with patch.object(W.QFileDialog,'getOpenFileNames',return_value=([str(path)],'')):
-            d.choose(3)
+            d.choose(2)
         self.pick(d,'新增')
         d.preview_btn.click()
         self.assertTrue(d.apply_btn.isEnabled(),d.note.text())
@@ -186,6 +183,10 @@ class RevisionTests(unittest.TestCase):
         self.assertEqual(d.candidate.count('LEFT JOIN ods.flags f ON f.id = a.id'),2)
         self.assertEqual(d.candidate.count('a.is_active'),2)
         self.assertTrue(d.candidate.endswith("a.is_active = '2';"))
+        d.tabs.setCurrentWidget(d.rules)
+        self.assertIn('ods_cust_df',d.rules.toPlainText())
+        self.assertIn('JOIN ods.flags',d.rules.toPlainText())
+        self.assertIn('is_active',d.rules.toPlainText())
 
     def test_editor_change_stops_apply(self):
         d=self.ready()
@@ -194,6 +195,50 @@ class RevisionTests(unittest.TestCase):
         self.assertFalse(d.apply_btn.isEnabled())
         self.assertEqual(self.doc.toPlainText(),'-- changed\n'+SQL)
 
+    def test_marked_and_unmarked(self):
+        d=self.dialog()
+        self.assertEqual(d.changes[0].kind,'修改')
+        self.assertIn('改用新的名称列',d.detail.toPlainText())
+        d.filter.setCurrentText('无标记')
+        self.assertTrue(d.grid.isRowHidden(0))
+        self.assertEqual(d.grid.currentRow(),1)
+        d.filter.setCurrentText('有标记')
+        self.assertTrue(d.grid.isRowHidden(1))
+        self.assertEqual(d.grid.currentRow(),0)
+
+    def test_paste_platform_sql_then_ddl(self):
+        from fs_revision import RevisionDialog
+        d=RevisionDialog(self.w,self.fs)
+        self.addCleanup(d.hide)
+        with patch.object(d,'input_text',side_effect=[SQL,DDL]):
+            d.paste_sql()
+            self.assertIsNot(d.doc,self.doc)
+            self.assertIsNone(d.doc.path)
+            self.pick(d,'新增')
+            self.pick(d,'修改')
+            d.preview_btn.click()
+            self.assertFalse(d.apply_btn.isEnabled())
+            self.assertIsNotNone(d.diff)
+            d.edit_ddl()
+        self.assertEqual(len(d.selected()),2)
+        d.preview_btn.click()
+        self.assertTrue(d.apply_btn.isEnabled(),d.note.text())
+        d.apply_btn.click()
+        self.assertEqual(d.doc.ddl,DDL)
+        self.assertIn('a.new_name',d.doc.toPlainText())
+        self.assertEqual(self.doc.toPlainText(),SQL)
+        self.assertEqual(self.original,[p.read_bytes() for p in self.files])
+
+    def test_reopen_after_apply(self):
+        from fs_revision import RevisionDialog
+        d=self.ready()
+        d.apply_btn.click()
+        after=RevisionDialog(self.w,self.fs,self.doc)
+        self.addCleanup(after.hide)
+        self.assertEqual([c.kind for c in after.changes],['待核对'])
+        self.assertIn('来源一致',after.detail.toPlainText())
+        self.assertFalse(after.take.isEnabled())
+
     def test_read_only_and_both_entries(self):
         from fs_revision import RevisionDialog
         self.w.mode.setCurrentIndex(1)
@@ -201,9 +246,11 @@ class RevisionTests(unittest.TestCase):
         with patch.object(RevisionDialog,'exec',lambda dialog:opened.append(dialog)):
             self.w.compare_fs_btn.click()
             d=opened[-1]
-            d.files=[self.old,self.new]
+            self.assertEqual(len(d.inputs),3)
+            d.fs_path=self.fs
             d.compare()
-            self.assertEqual(len(d.changes),2)
+            self.assertEqual(len(d.changes),1)
+            self.assertIn('改用新的名称列',d.detail.toPlainText())
             self.assertFalse(d.take.isEnabled())
             self.s.revision_btn.click()
             self.assertIs(opened[-1].doc,self.doc)

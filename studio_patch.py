@@ -1,4 +1,5 @@
 """R5 只改目标 INSERT 的投影。AST 用于定位和复核，写回只拼接原文字段。"""
+from collections import Counter
 from dataclasses import dataclass
 import re
 
@@ -6,6 +7,7 @@ import sqlglot
 from sqlglot import exp
 
 import fs_catalog
+import fs_delta
 from studio_review import table_name
 
 
@@ -31,18 +33,19 @@ def _schema(schemas, table):
     return matches[0] if matches else None
 
 
-def _branches(node):
+def _branches(node,readonly=False):
     if node is None:
         raise ValueError('未找到目标 SELECT')
-    if any(node.args.get(k) for k in ('order','sort','cluster','distribute')):
+    if not readonly and any(node.args.get(k) for k in ('order','sort','cluster','distribute')):
         raise ValueError('排序、分发可能依赖列位或别名，请人工核对')
-    if isinstance(node,exp.Union) and node.args.get('distinct') is False and not node.args.get('by_name'):
-        yield from _branches(node.left)
-        yield from _branches(node.right)
+    if (readonly and isinstance(node,exp.SetOperation) or
+            isinstance(node,exp.Union) and node.args.get('distinct') is False and not node.args.get('by_name')):
+        yield from _branches(node.left,readonly)
+        yield from _branches(node.right,readonly)
     elif isinstance(node,exp.Subquery):
-        yield from _branches(node.this)
+        yield from _branches(node.this,readonly)
     elif isinstance(node,exp.Select):
-        if (not node.args.get('from_') or any(node.args.get(k) for k in
+        if not readonly and (not node.args.get('from_') or any(node.args.get(k) for k in
                 ('group','distinct','having','qualify','laterals','into')) or
                 any(x.find(exp.Query,exp.AggFunc,exp.Window) for x in node.expressions)):
             raise ValueError('含聚合、去重、窗口、子查询或无来源的投影，请人工核对粒度')
@@ -81,10 +84,13 @@ def _direct_tables(tables,ctes):
             yield table_name(table),relation.alias_or_name,exposed
 
 
-def _branch(select, tokens, ends, ctes):
+def _branch(select, tokens, ends, ctes, readonly=False):
     """输出名须为列本身或显式别名，用其词元末尾定位，避免错误切分函数内的逗号。"""
     names, spans = [], []
     for expr in select.expressions:
+        if readonly:
+            names.append(expr.output_name.lower() if isinstance(expr,(exp.Alias,exp.Column)) else '')
+            continue
         if not isinstance(expr,(exp.Alias,exp.Column)) or expr.is_star:
             raise ValueError('存在星号或无别名表达式，请明确每一列的输出名')
         label = expr.args.get('alias') or expr.this
@@ -105,9 +111,10 @@ def _branch(select, tokens, ends, ctes):
         spans.append((tokens[start].start,tokens[end].end+1,tokens[end+1].start))
         start = end+2
 
-    tables = [select.args['from_'].this]+[j.this for j in select.args.get('joins',[])]
+    tables = [select.args['from_'].this] if select.args.get('from_') else []
+    tables.extend(j.this for j in select.args.get('joins',[]))
     aliases = [t.alias_or_name.lower() for t in tables]
-    if len(set(aliases))!=len(aliases):
+    if not readonly and len(set(aliases))!=len(aliases):
         raise ValueError('来源别名重复，无法唯一定位')
     return _Branch(select,names,spans,list(_direct_tables(tables,ctes)),aliases)
 
@@ -123,20 +130,20 @@ class _Plan:
     dynamic: list
 
 
-def _inspect(sql, ddl, dialect, old, new):
-    if not new.table or old.table.lower()!=new.table.lower():
-        raise ValueError('请先核对旧版和新版 FS 的目标表')
+def _inspect(sql, ddl, dialect, current, readonly=False):
+    if not current.table:
+        raise ValueError('请先核对当前 FS 的目标表')
     statements,tokens = _parse(sql,dialect)
     targets = []
     for stmt in statements:
         if isinstance(stmt,exp.Insert):
             target = stmt.this.this if isinstance(stmt.this,exp.Schema) else stmt.this
-            if isinstance(target,exp.Table) and _matches(table_name(target),new.table):
+            if isinstance(target,exp.Table) and _matches(table_name(target),current.table):
                 targets.append(stmt)
     if len(targets)!=1:
-        raise ValueError('请保留唯一一处写入 FS 目标表的 INSERT · '+new.table)
+        raise ValueError('请保留唯一一处写入 FS 目标表的 INSERT · '+current.table)
     stmt = targets[0]
-    if isinstance(stmt.this,exp.Schema) or stmt.args.get('by_name'):
+    if not readonly and (isinstance(stmt.this,exp.Schema) or stmt.args.get('by_name')):
         raise ValueError('INSERT 指定写入列，请人工同步列清单与投影')
     schemas = []
     for q in _parse(ddl,dialect)[0]:
@@ -147,9 +154,10 @@ def _inspect(sql, ddl, dialect, old, new):
         schema = fs_catalog.schema(q)
         if schema:
             schemas.append(schema)
-    schema = _schema(schemas,table_name(stmt.this))
+    target = stmt.this.this if isinstance(stmt.this,exp.Schema) else stmt.this
+    schema = _schema(schemas,table_name(target))
     columns,parts = schema[:2] if schema else ([],[])
-    partition = stmt.this.args.get('partition')
+    partition = target.args.get('partition')
     specified, dynamic = [], []
     if partition:
         for part in partition.expressions:
@@ -168,7 +176,9 @@ def _inspect(sql, ddl, dialect, old, new):
         raise ValueError('目标 DDL 存在重复列或重复分区列')
     ends = {t.end:i for i,t in enumerate(tokens)}
     ctes = {c.alias.lower() for c in stmt.find_all(exp.CTE)}
-    branches = [_branch(s,tokens,ends,ctes) for s in _branches(stmt.expression)]
+    branches = [_branch(s,tokens,ends,ctes,readonly) for s in _branches(stmt.expression,readonly)]
+    if readonly:
+        return _Plan(sql,statements,branches,schemas,columns,parts or specified,dynamic)
     for b in branches:
         if dynamic and b.names[-len(dynamic):]!=dynamic:
             raise ValueError('请先将动态分区列按顺序放在末尾 · '+', '.join(dynamic))
@@ -208,6 +218,13 @@ def _name(field):
     return field['tgt'].lower() if field else ''
 
 
+def _in_order(plan,b,name):
+    common = [n for n in b.names if n in plan.columns]
+    before = set(common[:common.index(name)])
+    wanted = set(plan.columns[:plan.columns.index(name)]) & set(common)
+    return before==wanted
+
+
 def _check(plan,b,c):
     old,new = _name(c.old),_name(c.new)
     if {old,new} & set(plan.partitions):
@@ -217,10 +234,7 @@ def _check(plan,b,c):
     if c.kind=='调序':
         if new not in plan.columns or new not in b.names:
             raise ValueError('调序需要目标 DDL 和已存在的输出列')
-        common = [n for n in b.names if n in plan.columns]
-        before = set(common[:common.index(new)])
-        wanted = set(plan.columns[:plan.columns.index(new)]) & set(common)
-        if before==wanted:
+        if _in_order(plan,b,new):
             return True
     src = _source(b,c.new,plan.schemas) if c.new else None
     if new and new in b.names and c.kind!='调序':
@@ -230,7 +244,7 @@ def _check(plan,b,c):
             raise ValueError('新输出名已存在，请核对来源 · '+new)
     if old:
         if not _same(b,old,_source(b,c.old,[])):
-            raise ValueError('原 SQL 与旧 FS 来源不符，或该列为计算表达式 · '+old)
+            raise ValueError('原 SQL 来源与对比时不符，或该列为计算表达式 · '+old)
         i = b.names.index(old)
         start,end,_ = b.spans[i]
         if '--' in plan.sql[start:end] or '/*' in plan.sql[start:end]:
@@ -259,13 +273,126 @@ def _review(plan,changes):
     return reasons
 
 
-def review(sql,ddl,dialect,old,new,changes):
+def review(sql,ddl,dialect,current,changes):
     """返回不可自动勾选的项目及原因。"""
     try:
-        plan = _inspect(sql,ddl,dialect,old,new)
+        plan = _inspect(sql,ddl,dialect,current)
     except ValueError as exc:
         return {c.key:str(exc) for c in changes}
     return _review(plan,changes)
+
+
+def _projection(branch,name,dialect):
+    """只记录原 SQL 能证明的输出名、表达式和直接来源，不伪造 Excel 行或旧模型。"""
+    row = {'tgt':name}
+    if branch.names.count(name)!=1:
+        return row,'输出名重复或分支缺列'
+    expr = branch.select.expressions[branch.names.index(name)].unalias()
+    if not isinstance(expr,exp.Column) or expr.is_star or expr.db:
+        row['calc'] = expr.sql(dialect=dialect)
+        return row,'原 SQL 为计算表达式或复杂来源'
+    row['src_col'] = expr.name
+    sources = branch.tables
+    if expr.table:
+        sources = [t for t in sources if t[1].lower()==expr.table.lower()]
+    elif len(branch.aliases)!=1:
+        return row,'多表查询未明确指定来源别名'
+    if len(sources)!=1:
+        return row,'原 SQL 的来源无法唯一定位'
+    table,alias,columns = sources[0]
+    row.update(physical=table,alias=alias)
+    if columns is not None and expr.name.lower() not in columns:
+        return row,'来源子查询未直接输出该列'
+    if sum(t[0]==table for t in branch.tables)>1:
+        return row,'同一来源表在 SQL 中对应多个别名'
+    return row,''
+
+
+def compare_current(sql,ddl,dialect,current):
+    """同一份 FS 被原地更新时，与目标 SQL 的实际投影对照。SQL 独有列绝不推断删除。"""
+    readonly = ''
+    try:
+        plan = _inspect(sql,ddl,dialect,current)
+    except ValueError as exc:
+        readonly = str(exc)
+        plan = _inspect(sql,'',dialect,current,readonly=True)
+    result = []
+    def add(kind,old,new,reason):
+        key = f'当前:{len(result)}:{_name(new or old)}'
+        if readonly and kind!='待核对':
+            kind,reason = '待核对',reason+'。'+readonly
+        result.append(fs_delta.Change(key,kind,old,new,reason,kind=='待核对'))
+
+    if readonly:
+        add('待核对',None,None,'仅按可识别的输出名核对 · '+readonly)
+    counts = Counter(_name(f) for f in current.fields)
+    actual = {}
+    for name in dict.fromkeys(n for b in plan.branches for n in b.names if n and n!='*'):
+        evidence = [_projection(b,name,dialect) for b in plan.branches]
+        row,issue = evidence[0]
+        if any(e!=evidence[0] for e in evidence[1:]):
+            row,issue = {'tgt':name},'各写入分支的来源、表达式或列名不一致'
+        actual[name] = row,issue
+
+    extras = {}
+    for name,(row,issue) in actual.items():
+        if name in counts or name in plan.dynamic or name in ('ins_dt','intgraid','dt'):
+            continue
+        extras[name] = row,issue
+        add('待核对',row,None,'仅 SQL 输出此列，请确认是否应保留，工具不会删除'+('。'+issue if issue else ''))
+
+    for field in current.fields:
+        name = _name(field)
+        row,issue = actual.get(name,(None,''))
+        if not fs_delta._IDENT.fullmatch(name) or counts[name]>1:
+            add('待核对',row,field,'当前 FS 英文名为空、无效或重复，请先核对')
+            continue
+        if issue:
+            add('待核对',row,field,issue)
+            continue
+        moved = row and name in plan.columns and any(not _in_order(plan,b,name) for b in plan.branches)
+        details = {'pk':'','calc':'','biz':'','filters':[],'note':'','getway':'',**field}
+        # 仅在不改 SQL、来源与列位一致时跳过主键变更警告，仍核对计算和业务规则。
+        if (row and not moved and _matches(row['physical'],field['physical'])
+                and row['src_col'].lower()==field['src_col'].lower()):
+            details['pk'] = ''
+        risk = fs_delta._risk(details)
+        if field.get('on'):
+            risk = '当前 FS 存在关联条件，请核对原 SQL 的关联关系'
+        if field.get('self_join') or any(sum(_matches(t[0],field['physical']) for t in b.tables)>1
+                                         for b in plan.branches):
+            risk = '来源表存在多个别名，请核对关联角色'
+        if not risk:
+            try:
+                for b in plan.branches:
+                    _source(b,field,plan.schemas)
+            except ValueError as exc:
+                risk = str(exc)
+        if not row:
+            possible = [n for n,(r,w) in extras.items() if w or
+                        (_matches(r.get('physical',''),field['physical']) and
+                         r.get('src_col','').lower()==field['src_col'].lower())]
+            if possible:
+                risk = '请排除改名或未确认来源 · '+', '.join(possible)
+            add('待核对' if risk else '新增',None,field,risk or '当前 FS 有此列，原 SQL 未输出。按目标 DDL 确定列位')
+            continue
+        if not _matches(row['physical'],field['physical']):
+            risk = '原 SQL 与当前 FS 的来源表不一致，请核对关联关系'
+        if row['src_col'].lower()!=field['src_col'].lower():
+            add('待核对' if risk else '修改',row,field,
+                risk or f"来源字段 {row['src_col']} → {field['src_col']}")
+            continue
+        if field.get('marks') and _matches(row['physical'],field['physical']):
+            note = '来源一致，请核实标记意图'
+            if moved:
+                note += f'。按目标 DDL 应在第 {plan.columns.index(name)+1} 列'
+            add('待核对',row,field,note+('。'+risk if risk else ''))
+        elif moved:
+            add('待核对' if risk else '调序',row,field,risk or f'按目标 DDL 放到第 {plan.columns.index(name)+1} 列')
+        elif risk:
+            add('待核对',row,field,risk)
+    order = {name:i for i,name in enumerate(plan.columns)}
+    return sorted(result,key=lambda c:order.get(_name(c.new or c.old),len(order)))
 
 
 def _rewrite(plan,b,selected):
@@ -381,12 +508,12 @@ def _order_errors(plan):
     return errors
 
 
-def preview(sql,ddl,dialect,old,new,changes,selected):
+def preview(sql,ddl,dialect,current,changes,selected):
     """返回候选原文、检查说明、禁止应用的原因。任何环节都不执行 SQL。"""
     picks = [c for c in changes if c.key in selected]
     if not picks or len(picks)!=len(selected):
         raise ValueError('请重新选择有效的变更项')
-    plan = _inspect(sql,ddl,dialect,old,new)
+    plan = _inspect(sql,ddl,dialect,current)
     reasons = _review(plan,picks)
     if reasons:
         raise ValueError(next(iter(reasons.values())))
@@ -404,7 +531,7 @@ def preview(sql,ddl,dialect,old,new,changes,selected):
     candidate = ''.join(pieces)+sql[offset:]
     if candidate==sql:
         raise ValueError('当前勾选项未改变 SQL，请核对目标 DDL 或选择关联的调序项')
-    check = _inspect(candidate,ddl,dialect,old,new)
+    check = _inspect(candidate,ddl,dialect,current)
     if [b.names for b in check.branches]!=expected:
         raise ValueError('修改后输出列与所选项不一致，已停止')
     selected_old = {_name(c.old) for c in picks if c.kind!='调序'}
@@ -415,7 +542,7 @@ def preview(sql,ddl,dialect,old,new,changes,selected):
                 raise ValueError('发现未选字段的表达式变化 · '+name)
         for c in picks:
             if c.new and not _same(b,_name(c.new),_source(b,c.new,plan.schemas)):
-                raise ValueError('修改后来源与新版 FS 不一致 · '+_name(c.new))
+                raise ValueError('修改后来源与当前 FS 不一致 · '+_name(c.new))
     # 仅在解析副本清除目标投影，比较完整脚本，涵盖 CTE、JOIN、WHERE、分区及其他语句。
     for b in plan.branches+check.branches:
         b.select.set('expressions',[])
@@ -429,8 +556,8 @@ def preview(sql,ddl,dialect,old,new,changes,selected):
     return candidate,notes,blockers
 
 
-def build(sql,ddl,dialect,old,new,changes,selected):
-    candidate,notes,blockers = preview(sql,ddl,dialect,old,new,changes,selected)
+def build(sql,ddl,dialect,current,changes,selected):
+    candidate,notes,blockers = preview(sql,ddl,dialect,current,changes,selected)
     if blockers:
         raise ValueError('\n'.join(blockers))
     return candidate,notes

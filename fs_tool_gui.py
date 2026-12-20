@@ -255,7 +255,7 @@ class ToolApp(W.QMainWindow):
             self.nav.append(nav)
             header.addWidget(nav)
         header.addStretch()
-        header.addWidget(label("0.3.0 R5",12,MUTED))
+        header.addWidget(label("0.3.0 R5.1",12,MUTED))
         self.library = label("", 13)
         self.theme_button = button("", lambda: self.set_appearance(not theme.is_dark()), flat=True)
         self.theme_button.setIconSize(QSize(18,18))
@@ -381,8 +381,8 @@ class ToolApp(W.QMainWindow):
         mode_bar = box(None,gap=6)
         main.addLayout(mode_bar)
         mode_bar.addWidget(self.mode_info,1)
-        self.compare_fs_btn = button("新旧 FS 对比",lambda:self.open_revision(True),"grid")
-        self.compare_fs_btn.setToolTip("直接选择两份 FS，只读对比。可选中一份新版 FS 后打开")
+        self.compare_fs_btn = button("核对存量 SQL",lambda:self.open_revision(True),"grid")
+        self.compare_fs_btn.setToolTip("读取一份 ECM 下载的 FS，核对 ITBP 标记和中台 SQL")
         mode_bar.addWidget(self.compare_fs_btn)
         mrow.addWidget(label("中文表名", 14, INK, True))
         self.model_cn_edit = W.QLineEdit()
@@ -584,7 +584,7 @@ class ToolApp(W.QMainWindow):
         self.show_ai_options()
         self.mode_info.setVisible(mode!="full")
         self.mode_info.setWordWrap(True)
-        self.mode_info.setText("可直接只读对比新旧 FS。修改 SQL 时请提供原脚本和最新目标表 DDL。"
+        self.mode_info.setText("选一份 ECM 下载的 FS，查看标记并粘贴中台 SQL。应用前请补充目标 DDL。"
                                if mode=="modify" else "预检命名和结构，不修改文件，不调用 AI。双击问题复制位置，可导出审查汇总。")
         self.intro_note.setText("只读体检，不修改文件" if mode=="audit" else "只补空白英文名，直接写回原件。请先关闭 Excel 或 WPS")
         self.attach_old.setVisible(mode=="modify")
@@ -607,7 +607,7 @@ class ToolApp(W.QMainWindow):
         if from_fs:
             paths = self.selected()
             if len(paths)>1:
-                self.feedback("请只选一份新版 FS，旧版在对比窗口中选择")
+                self.feedback("请只选一份从 ECM 下载的当前 FS")
                 return
             path = Path(paths[0]).resolve() if paths else None
             matches = [studio.tabs.widget(i) for i in range(studio.tabs.count())]
