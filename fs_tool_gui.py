@@ -255,7 +255,7 @@ class ToolApp(W.QMainWindow):
             self.nav.append(nav)
             header.addWidget(nav)
         header.addStretch()
-        header.addWidget(label("0.3.0 R4",12,MUTED))
+        header.addWidget(label("0.3.0 R5",12,MUTED))
         self.library = label("", 13)
         self.theme_button = button("", lambda: self.set_appearance(not theme.is_dark()), flat=True)
         self.theme_button.setIconSize(QSize(18,18))
@@ -378,7 +378,12 @@ class ToolApp(W.QMainWindow):
         mrow = box(self.model_row, gap=6)
         main.addWidget(self.model_row)
         self.mode_info = label("",13,MUTED)
-        main.addWidget(self.mode_info)
+        mode_bar = box(None,gap=6)
+        main.addLayout(mode_bar)
+        mode_bar.addWidget(self.mode_info,1)
+        self.compare_fs_btn = button("新旧 FS 对比",lambda:self.open_revision(True),"grid")
+        self.compare_fs_btn.setToolTip("直接选择两份 FS，只读对比。可选中一份新版 FS 后打开")
+        mode_bar.addWidget(self.compare_fs_btn)
         mrow.addWidget(label("中文表名", 14, INK, True))
         self.model_cn_edit = W.QLineEdit()
         self.model_cn_edit.setPlaceholderText("读取 FS 中文表名")
@@ -579,10 +584,11 @@ class ToolApp(W.QMainWindow):
         self.show_ai_options()
         self.mode_info.setVisible(mode!="full")
         self.mode_info.setWordWrap(True)
-        self.mode_info.setText("保留已有名称。补空并体检后，选择单份 FS 关联原 SQL，再补充目标 DDL。"
+        self.mode_info.setText("可直接只读对比新旧 FS。修改 SQL 时请提供原脚本和最新目标表 DDL。"
                                if mode=="modify" else "预检命名和结构，不修改文件，不调用 AI。双击问题复制位置，可导出审查汇总。")
         self.intro_note.setText("只读体检，不修改文件" if mode=="audit" else "只补空白英文名，直接写回原件。请先关闭 Excel 或 WPS")
         self.attach_old.setVisible(mode=="modify")
+        self.compare_fs_btn.setVisible(mode=="modify")
         self.single.setVisible(mode!="audit")
         self.single.menu().actions()[0].setVisible(mode=="full")
         for opt in self.ai_options.values():
@@ -590,6 +596,29 @@ class ToolApp(W.QMainWindow):
         for item in [self.resolve, self.rule_btn, self.handoff, *self.links[1:]]:
             item.setVisible(mode!="audit")
         self.selection()
+
+    def open_revision(self,from_fs=False):
+        if self.batch:
+            self.feedback("请等待当前加工完成")
+            return
+        from fs_revision import RevisionDialog
+        studio = self.studio
+        doc = studio.doc()
+        if from_fs:
+            paths = self.selected()
+            if len(paths)>1:
+                self.feedback("请只选一份新版 FS，旧版在对比窗口中选择")
+                return
+            path = Path(paths[0]).resolve() if paths else None
+            matches = [studio.tabs.widget(i) for i in range(studio.tabs.count())]
+            matches = [d for d in matches if d.context and Path(d.context[0]).resolve()==path]
+            if doc not in matches:
+                doc = matches[0] if len(matches)==1 else None
+        else:
+            path = doc.context[0] if doc and doc.context else None
+        dialog = RevisionDialog(self,path,doc)
+        dialog.exec()
+        dialog.deleteLater()
 
     def open_existing(self):
         paths = self.selected()
@@ -661,7 +690,7 @@ class ToolApp(W.QMainWindow):
 
     def check_library(self):
         missing = [n for n in fspaths.SEEDS if not os.path.isfile(os.path.join(self.home, n))]
-        self.library.setText("●  词库缺文件" if missing else "●  词库已加载")
+        self.library.setText("●  词库缺文件" if missing else "●  演示词库" if fspaths.is_demo(self.home) else "●  词库已加载")
         theme.style(self.library, f"color:{RED if missing else GREEN};font-size:13px;")
         self.library.setToolTip("\n".join([self.home] + missing))
 
@@ -885,6 +914,7 @@ class ToolApp(W.QMainWindow):
         self.summary.setEnabled(bool(self.files) and not self.batch)
         for item in (self.resolve, self.attach_old, *self.links):
             item.setEnabled(len(paths)==1 and not self.batch)
+        self.compare_fs_btn.setEnabled(not self.batch)
         self.rule_btn.setEnabled(not self.batch)
         self.model_btn.setEnabled(bool(paths) and not self.batch)
         self.attach_old.setToolTip("选择单份 FS，再选择原有 SQL 文件")
@@ -1142,7 +1172,7 @@ class ToolApp(W.QMainWindow):
         for w in [self.add, self.folder, self.single, self.clear, self.config, self.search,
                   self.model_cn_edit, self.model_btn, self.domain_box, self.suffix_box, *self.links]:
             w.setEnabled(False)
-        for item in (self.mode, self.summary, self.resolve, self.rule_btn, self.attach_old, self.handoff):
+        for item in (self.mode, self.summary, self.resolve, self.rule_btn, self.attach_old, self.compare_fs_btn, self.handoff):
             item.setEnabled(False)
         self.batch.start()
 

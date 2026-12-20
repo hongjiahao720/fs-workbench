@@ -1,19 +1,11 @@
 # -*- coding: utf-8 -*-
-"""词库目录解析 —— 让这个工具既能用你的知识库，也能直接发给别人用。
-
-解析顺序（先命中先用）：
-  1. 环境变量 FS_NAMER_HOME 指向的目录（显式指定，优先级最高）
-  2. exe 同目录下的 data\\ 且里面有 01-词根词典.csv（别人拿到的发行版就是这种形态）
-  3. E:\\知识库\\20-命名（你自己机器上的知识库，改 CSV 立即生效）
-  4. 都没有 → 用 exe 同目录的 data\\，并把打包进来的种子词库释放过去
-
-为什么本机不走 data\\ 优先：
-  你维护词库的地方是 E:\\知识库\\20-命名，那才是唯一真源。
-  如果 data\\ 优先，你自己改完知识库却发现程序在读别处，那是最难查的坑。
-"""
+"""词库解析。明确指定的目录和已有词库必须完整，仅首次启动时向空白默认目录写入演示数据。"""
+import filecmp
 import os
 import shutil
 import sys
+import tempfile
+from pathlib import Path
 
 SEEDS = (
     "01-词根词典.csv",
@@ -44,67 +36,75 @@ def bundle_dir():
     return getattr(sys, "_MEIPASS", os.path.join(base_dir(), "demo"))
 
 
-def _has_data(d):
-    return bool(d) and os.path.isfile(os.path.join(d, SEEDS[0]))
-
-
 def _writable(d):
-    """目录能否创建文件。exe 放在 Program Files、只读网络盘时这里会是 False。"""
     try:
         os.makedirs(d, exist_ok=True)
-        probe = os.path.join(d, ".w_test")
-        with open(probe, "w") as f:
-            f.write("1")
-        os.remove(probe)
-        return True
+        with tempfile.TemporaryFile(dir=d):
+            return True
     except OSError:
         return False
 
 
 def data_dir():
-    env = os.environ.get("FS_NAMER_HOME")
-    if env:
-        return env
-
+    home = os.environ.get("FS_NAMER_HOME")
+    if home:
+        return os.path.abspath(home)
+    root = os.environ.get("FS_KB_ROOT")
+    if root:
+        return os.path.abspath(os.path.join(root, "20-命名"))
     beside = os.path.join(base_dir(), "data")
-    if _has_data(beside):
-        return beside
-
-    if _has_data(KB_DIR):
-        return KB_DIR
-
-    # 落到这里说明既没有自己的词库、也没有 E:\知识库 —— 也就是"别人第一次用"。
-    # 先试 exe 同目录；那里不可写（Program Files、只读共享盘）就退到用户目录，
-    # 否则会连启动都失败，而且窗口程序崩在 import 阶段是没有任何提示的。
+    for folder in (beside, KB_DIR):
+        if any(os.path.isfile(os.path.join(folder, name)) for name in SEEDS):
+            return folder
     if _writable(beside):
         return beside
-    fallback = os.path.join(
-        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
-        "FS字段命名工具", "data")
-    return fallback
+    return os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                        "FS字段命名工具", "data")
+
+
+def knowledge_root():
+    root = os.environ.get("FS_KB_ROOT")
+    if root:
+        path = Path(root).resolve()
+        if not path.is_dir():
+            raise FileNotFoundError(f"找不到 FS_KB_ROOT 指向的知识库目录 {path}")
+        return path
+    home = Path(ensure()).resolve()
+    if home == Path(KB_DIR) or (home.name == "20-命名" and (home.parent / "INDEX.md").is_file()):
+        return home.parent
+    return home
+
+
+def is_demo(folder):
+    """对照随附的演示词根词典，避免将已复制的示例误当作业务词库。"""
+    sample = Path(bundle_dir()) / SEEDS[0]
+    target = Path(folder) / SEEDS[0]
+    return sample.is_file() and target.is_file() and filecmp.cmp(sample, target, shallow=False)
 
 
 def seed(target=None):
-    """把打包进来的种子词库释放到目标目录。返回实际释放的文件数。"""
-    target = target or data_dir()
-    os.makedirs(target, exist_ok=True)
-    n = 0
-    src_dir = bundle_dir()
+    """只向默认的空目录释放演示文件。"""
+    if os.environ.get("FS_NAMER_HOME") or os.environ.get("FS_KB_ROOT"):
+        return 0
+    default = Path(data_dir())
+    target = Path(target or default)
+    if target != default or target == Path(KB_DIR):
+        return 0
+    target.mkdir(parents=True, exist_ok=True)
+    if any(target.iterdir()):
+        return 0
     for name in SEEDS:
-        dst = os.path.join(target, name)
-        if os.path.exists(dst):
-            continue
-        src = os.path.join(src_dir, name)
-        if os.path.isfile(src):
-            shutil.copy(src, dst)
-            n += 1
-    return n
+        shutil.copy(Path(bundle_dir()) / name, target / name)
+    return len(SEEDS)
 
 
 def ensure():
-    """确保词库目录可用，缺失的种子文件补齐，返回目录路径。"""
     d = data_dir()
-    seed(d)
+    if not os.path.isfile(os.path.join(d, SEEDS[0])):
+        seed(d)
+    missing = [name for name in SEEDS if not os.path.isfile(os.path.join(d, name))]
+    if missing:
+        raise FileNotFoundError(f"词库目录 {d} 缺少 {'、'.join(missing)}。请核对 FS_NAMER_HOME 或 FS_KB_ROOT。")
     return d
 
 

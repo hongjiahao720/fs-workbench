@@ -23,3 +23,5 @@ sql-workspace.json
 appearance.ini
 assistant.sqlite*
 ai_config.json
+chat.ini
+ai_cache.json
