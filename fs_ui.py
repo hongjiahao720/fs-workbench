@@ -3,8 +3,8 @@ import re
 
 import fs_theme as theme
 from PySide6 import QtWidgets as W
-from PySide6.QtCore import Qt, QSize, QRect
-from PySide6.QtGui import QColor, QIcon, QPixmap, QPainter, QSyntaxHighlighter, QShortcut
+from PySide6.QtCore import Qt, QSize, QRect, QPoint
+from PySide6.QtGui import QColor, QIcon, QPixmap, QPainter, QSyntaxHighlighter, QShortcut, QTextCursor
 from PySide6.QtSvg import QSvgRenderer
 
 BLUE = "#2563eb"
@@ -18,8 +18,8 @@ PURPLE = "#7944dc"
 STYLE = """
 QWidget {font: 14px "Microsoft YaHei UI"; color:#17233c;}
 QMainWindow, QDialog, QMenu, QTabWidget::pane {background:white;}
-QFrame#sidebar {background:#f2f6fc;border-right:1px solid #dee6f2;}
-QFrame#top {background:#fbfcff;border-bottom:1px solid #dfe6ef;}
+QFrame#sidebar {background:#f8fafc;border-right:1px solid #dee6f2;}
+QFrame#top {background:white;border-bottom:1px solid #dfe6ef;}
 QFrame#bottom {background:#f8fafc;border-top:1px solid #dfe6ef;}
 QPushButton, QToolButton, QLineEdit, QSpinBox {
  background:white; border:1px solid #d4dfed; border-radius:7px; padding:6px 12px;
@@ -27,7 +27,20 @@ QPushButton, QToolButton, QLineEdit, QSpinBox {
 QPushButton {font-weight:500; min-height:21px;}
 QPushButton[flat="true"] {background:transparent;border:1px solid transparent;padding:5px;}
 QPushButton:hover, QToolButton:hover, QMenu::item:selected {background:#e9f1ff;color:#1654d1;}
-QPushButton#primary {background:#2563eb;color:white;border:none;font-weight:bold;padding:9px 18px;}
+QPushButton#primary {background:#2563eb;color:white;border:none;font-weight:bold;padding:7px 14px;}
+QPushButton#section {background:transparent;color:#475569;border:0;border-radius:0;
+ border-bottom:3px solid transparent;padding:12px 14px;font-size:15px;font-weight:bold;}
+QPushButton#section:hover {color:#2563eb;background:#f6f9fe;}
+QPushButton#section:checked {color:#2563eb;background:#f6f9fe;border-bottom-color:#2563eb;}
+QProgressBar {border:0;background:#e1e8f1;border-radius:3px;}
+QProgressBar::chunk {background:#2563eb;border-radius:3px;}
+QComboBox {background:white;border:1px solid #d4dfed;border-radius:6px;padding:5px 8px;}
+QComboBox QAbstractItemView {background:white;selection-background-color:#e9f1ff;selection-color:#144fba;}
+QTreeWidget, QTextBrowser {background:white;outline:none;border:none;}
+QTreeWidget::item {padding:4px 1px;border-radius:4px;}
+QTreeWidget::item:hover {background:#f1f3f5;}
+QTreeWidget::item:selected {background:#deebff;color:#144fba;}
+QToolTip {background:#f7faff;color:#17233c;border:1px solid #ccd2da;padding:4px;}
 QPushButton#primary:hover {background:#164dc6;}
 QPushButton:disabled, QPushButton#primary:disabled {color:#92a1b7;background:#edf1f7;border-color:#e6ebf3;}
 QLineEdit:focus, QSpinBox:focus {border-color:#518afa;}
@@ -38,7 +51,7 @@ QListWidget::item {padding:8px 10px;border-radius:7px;margin:2px 0;}
 QListWidget::item:hover {background:#e7eef9;}
 QListWidget::item:selected {background:#dbeafe;color:#144fba;}
 QTabWidget::pane {border:0;border-top:1px solid #dee6f0;}
-QTabBar::tab {padding:10px 14px;color:#475569;border-bottom:3px solid transparent;
+QTabBar::tab {padding:8px 10px;color:#475569;border-bottom:3px solid transparent;
  font-size:15px;font-weight:600;margin-right:10px;}
 QTabBar::tab:hover {color:#2563eb;}
 QTabBar::tab:selected {color:#215dea;border-bottom:3px solid #2563eb;}
@@ -47,8 +60,12 @@ QTableWidget {border:1px solid #dee5ee;background:white;selection-background-col
 QTableWidget::item {border-bottom:1px solid #edf1f6;padding:5px 8px;}
 QHeaderView::section {background:#f2f6fb;color:#334155;padding:8px;border:0;font-weight:bold;}
 QTableCornerButton::section {background:#f2f6fb;border:0;}
-QPlainTextEdit {background:#162035;color:#dae5f8;font:14px "Consolas","Microsoft YaHei UI";
- border:0;border-radius:6px;padding:9px;selection-background-color:#355286;}
+QPlainTextEdit {background:#fcfdff;color:#17233c;font:15px "Consolas","Microsoft YaHei UI";
+ border:1px solid #dee5ee;border-radius:5px;padding:8px;selection-background-color:#285fd8;selection-color:#ffffff;}
+QPlainTextEdit#script {border:0;border-radius:0;padding:8px 6px;}
+QScrollBar:horizontal {background:#f5f8fc;height:10px;margin:0;}
+QScrollBar::handle:horizontal {background:#bbc9db;min-width:22px;border-radius:4px;}
+QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal {width:0;}
 QScrollBar:vertical {background:#f5f8fc;width:10px;margin:0;}
 QScrollBar::handle:vertical {background:#bbc9db;min-height:22px;border-radius:4px;}
 QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
@@ -56,6 +73,13 @@ QSplitter::handle {background:#e1e8f1;}
 """
 
 PATHS = {
+    "grid": "M3 4H21V20H3Z M3 9H21 M9 9V20",
+    "terminal": "M4 4H20Q22 4 22 6V18Q22 20 20 20H4Q2 20 2 18V6Q2 4 4 4Z M6 9L9 12L6 15 M12 15H17",
+    "star": "M10 3Q11 11 19 12Q11 13 10 21Q9 13 1 12Q9 11 10 3 M19 1V7M16 4H22 M19 17V21M17 19H21",
+    "sun": "M17 12A5 5 0 1 1 7 12A5 5 0 1 1 17 12 M12 1V4M12 20V23M1 12H4M20 12H23 M4 4L6 6M18 18L20 20M4 20L6 18M18 6L20 4",
+    "moon": "M19 16A9 9 0 0 1 8 4A9 9 0 1 0 19 16Z",
+    "close": "M6 6L18 18 M18 6L6 18",
+    "panel": "M3 4H21V20H3Z M15 4V20",
     "layers": "M2 7 12 2 22 7 12 12Z M2 12 12 17 22 12 M2 17 12 22 22 17",
     "add": "M12 3V21M3 12H21",
     "folder": "M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18Z",
@@ -76,7 +100,13 @@ def icon(key, color=INK):
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
            f'<path d="{PATHS[key]}" fill="none" stroke="{color}" stroke-width="1.8" '
            'stroke-linejoin="round" stroke-linecap="round"/></svg>')
-    pix = QPixmap(64, 64)
+    if key == "layers":
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+               '<path fill="#1b41c9" d="M2 16 16 24 30 16V23L16 31 2 23Z"/>'
+               '<path fill="#347bff" d="M2 9 16 1 30 9 16 17 2 9V16L16 24 30 16V9Z"/>'
+               '<path fill="#88c6ff" d="M2 9 16 1 30 9 16 17Z"/>'
+               '<path fill="#fff" d="M9 9 16 5 23 9 16 13Z"/></svg>')
+    pix = QPixmap(128, 128)
     pix.fill(Qt.transparent)
     painter = QPainter(pix)
     QSvgRenderer(svg.encode()).render(painter)
@@ -132,7 +162,7 @@ class Results(W.QWidget):
     def __init__(self, headers, filters, widths):
         super().__init__()
         layout = box(self, True, (0, 12, 0, 0))
-        bar = box(None)
+        bar = self.bar = box(None,gap=6)
         layout.addLayout(bar)
         self.buttons = {}
         self.active = "全部"
@@ -177,13 +207,18 @@ class Results(W.QWidget):
             btn.setText(f"{key}  {count}")
         self.select("全部" if reset else self.active)
 
+    def filtered(self, key):
+        return [r for r in self.rows if key == "全部" or r[0] == key]
+
     def select(self, key):
         self.active = key
         for name, (btn, _, _) in self.buttons.items():
             btn.setChecked(name == key)
-        rows = [r for r in self.rows if key == "全部" or r[0] == key]
+        rows = self.filtered(key)
+        self.visible_rows = rows
         table = self.table
         table.setUpdatesEnabled(False)
+        table.setCurrentCell(-1, -1)
         table.clearContents()
         table.setRowCount(len(rows))
         for i, row in enumerate(rows):
@@ -211,7 +246,7 @@ class SqlColors(QSyntaxHighlighter):
 
     def highlightBlock(self, text):
         for m in self.pattern.finditer(text):
-            color = ("#87aa95", "#ffd290", "#84c9ff")[m.lastindex - 1]
+            color = theme.color(("#76869c", "#11734b", "#753ba6")[m.lastindex - 1])
             self.setFormat(m.start(), len(m[0]), QColor(color))
 
 
@@ -221,19 +256,42 @@ class LineNumbers(W.QWidget):
         self.editor = editor
         editor.updateRequest.connect(lambda *_: self.update())
 
+    def mousePressEvent(self,event):
+        view = self.editor
+        if view.folding and event.button()==Qt.LeftButton:
+            y = int(event.position().y())
+            cursor = view.cursorForPosition(QPoint(0,y))
+            rect = view.cursorRect(cursor)
+            if rect.top()<=y<=rect.bottom():
+                view.folding.toggle(cursor.blockNumber())
+                view.setFocus()
+
     def paintEvent(self, event):
         view = self.editor
         painter = QPainter(self)
-        painter.setPen(QColor("#869bb6"))
+        muted = QColor(theme.color("#76869c"))
+        blue = QColor(theme.color(BLUE))
+        folding = view.folding
+        gap = 22 if folding else 9
         painter.setFont(view.font())
         block = view.firstVisibleBlock()
         while block.isValid():
             y = view.blockBoundingGeometry(block).translated(view.contentOffset()).top()
             if y > self.height():
                 break
-            painter.drawText(0, round(y), self.width() - 9, view.fontMetrics().height(),
-                             Qt.AlignRight | Qt.AlignVCenter, str(block.blockNumber() + 1))
-            block = block.next()
+            n = block.blockNumber()
+            if block.isVisible():
+                painter.setPen(muted)
+                painter.drawText(0, round(y), self.width() - gap, view.fontMetrics().height(),
+                                 Qt.AlignRight | Qt.AlignVCenter, str(n+1))
+                if folding and n in folding.ranges:
+                    painter.setPen(blue if n in folding.collapsed else muted)
+                    painter.drawText(self.width()-gap,round(y),gap,view.fontMetrics().height(),
+                                     Qt.AlignCenter,"▶" if n in folding.collapsed else "▼")
+            if folding and n in folding.hidden:
+                block = view.document().findBlockByNumber(folding.hidden[n])
+            else:
+                block = block.next()
 
 
 class SqlEditor(W.QPlainTextEdit):
@@ -241,12 +299,81 @@ class SqlEditor(W.QPlainTextEdit):
         super().__init__()
         self.setReadOnly(True)
         self.setLineWrapMode(W.QPlainTextEdit.NoWrap)
+        self.setObjectName("script")
+        self.folding = None
         self.numbers = LineNumbers(self)
+        self.cursorPositionChanged.connect(self.highlight_line)
+        self.textChanged.connect(self.refresh_text)
         self.blockCountChanged.connect(self.layout_numbers)
         self.layout_numbers()
 
+    def enable_folding(self):
+        from sql_folding import Folding
+        self.folding = Folding(self)
+        self.numbers.setToolTip("单击带箭头的行号折叠或展开代码")
+        self.cursorPositionChanged.connect(self.folding.reveal_cursor)
+        self.selectionChanged.connect(self.folding.reveal_cursor)
+        self.layout_numbers()
+        self.highlight_line()
+
+    def paintEvent(self,event):
+        super().paintEvent(event)
+        if not self.folding or not self.folding.hidden:
+            return
+        # 仅在可见行末绘制提示，复制、查找和保存始终使用原文。
+        painter = QPainter(self.viewport())
+        painter.setPen(QColor(theme.color(BLUE)))
+        font = painter.font()
+        font.setPixelSize(12)
+        painter.setFont(font)
+        block = self.firstVisibleBlock()
+        while block.isValid():
+            cursor = QTextCursor(block)
+            if self.cursorRect(cursor).top()>event.rect().bottom():
+                break
+            n = block.blockNumber()
+            end = self.folding.hidden.get(n)
+            if end is not None:
+                cursor.movePosition(QTextCursor.EndOfBlock)
+                rect = self.cursorRect(cursor)
+                painter.drawText(rect.right()+10,rect.top(),130,rect.height(),
+                                 Qt.AlignLeft | Qt.AlignVCenter,f"⋯  已折叠 {end-n-1} 行")
+                block = self.document().findBlockByNumber(end)
+            else:
+                block = block.next()
+
+    def keyPressEvent(self,event):
+        if self.folding and self.folding.hidden and not self.textCursor().hasSelection():
+            cursor = self.textCursor()
+            if event.key()==Qt.Key_Delete and cursor.atBlockEnd() and cursor.blockNumber() in self.folding.hidden:
+                self.folding.unfold()
+                return
+            if event.key()==Qt.Key_Backspace and cursor.atBlockStart():
+                for header,end in self.folding.hidden.items():
+                    if end==cursor.blockNumber():
+                        self.folding.toggle(header)
+                        return
+        super().keyPressEvent(event)
+
+    def refresh_text(self):
+        # modificationChanged 可能在 Qt 正在替换文本块时发出，此时重绘选区不安全。
+        self.numbers.setVisible(not self.document().isEmpty())
+        self.highlight_line()
+
+    def highlight_line(self):
+        if self.document().isEmpty():
+            self.setExtraSelections([])
+        elif not self.isReadOnly():
+            from PySide6.QtGui import QTextFormat
+            current = W.QTextEdit.ExtraSelection()
+            current.format.setBackground(QColor(theme.color("#eef5ff")))
+            current.format.setProperty(QTextFormat.FullWidthSelection, True)
+            current.cursor = self.textCursor()
+            current.cursor.clearSelection()
+            self.setExtraSelections([current]+(self.folding.highlights() if self.folding else []))
+
     def layout_numbers(self):
-        width = self.fontMetrics().horizontalAdvance("0") * max(3, len(str(self.blockCount()))) + 15
+        width = self.fontMetrics().horizontalAdvance("0") * max(3, len(str(self.blockCount()))) + (28 if self.folding else 15)
         self.setViewportMargins(width, 0, 0, 0)
         self.numbers.setGeometry(self.viewport().x() - width, self.viewport().y(),
                                  width, self.viewport().height())
@@ -255,6 +382,7 @@ class SqlEditor(W.QPlainTextEdit):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.layout_numbers()
+        self.highlight_line()
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.ControlModifier:
@@ -286,6 +414,8 @@ class SqlPage(W.QWidget):
         short.setContext(Qt.WidgetWithChildrenShortcut)
         short.activated.connect(self.search.setFocus)
         self.copy_btn = button("复制 SQL", self.copy)
+        self.guard = lambda: True
+        self.draft = False
         self.export_btn = button("导出 SQL", self.export)
         bar.addWidget(self.copy_btn)
         bar.addWidget(self.export_btn)
@@ -299,6 +429,7 @@ class SqlPage(W.QWidget):
 
     def show_result(self, path, sql, hint):
         self.path, self.sql = path, sql
+        self.export_btn.setText("导出草稿" if self.draft and sql else "导出 SQL")
         self.note.setText(hint)
         self.note.setToolTip(hint)
         self.note.setMinimumWidth(0)
@@ -317,17 +448,31 @@ class SqlPage(W.QWidget):
             if not self.view.find(query):
                 self.feedback("未找到匹配内容")
 
+    def extension(self):
+        return ".draft.sql" if self.draft else ".sql"
+
+    def output_text(self):
+        return ("-- 草稿，未通过校验，禁止直接上线\n" if self.draft else "") + self.sql
+
     def copy(self):
-        W.QApplication.clipboard().setText(self.sql)
+        if not self.sql or not self.guard():
+            return
+        W.QApplication.clipboard().setText(self.output_text())
         self.feedback("已复制 " + self.title)
 
     def export(self):
-        default = self.path.rsplit(".", 1)[0] + "-" + self.title.replace(" ", "") + ".sql"
+        if not self.sql or not self.guard():
+            return
+        default = self.path.rsplit(".", 1)[0] + "-" + self.title.replace(" ", "") + self.extension()
         path, _ = W.QFileDialog.getSaveFileName(self, "导出 SQL", default, "SQL 文件 (*.sql)")
         if path:
             from fs_workbench import save_text
             try:
-                save_text(path, self.sql)
+                if not self.guard():
+                    return
+                if not path.lower().endswith(".sql"):
+                    raise OSError("请选择 .sql 文件")
+                save_text(path, self.output_text())
                 self.feedback("已导出 " + path)
             except OSError as exc:
                 W.QMessageBox.warning(self, "导出失败", str(exc))

@@ -52,6 +52,10 @@ _IDENT = r'[A-Za-z_][A-Za-z_0-9]*'
 _LITERAL = r"'[^'\\\r\n]*'"
 
 
+def _concat_part(expr):
+    return "COALESCE(CAST(%s AS STRING), '')" % expr
+
+
 def string_expr(rule, source, alias_for):
     """中文拼接按完整参数解析，单引号中的加号和逗号保留。"""
     m = re.fullmatch(r'(分隔)?拼接\s*[:：]\s*(.+)', rule)
@@ -70,7 +74,7 @@ def string_expr(rule, source, alias_for):
                 parts.append(arg)
             else:
                 table, _, col = arg.rpartition('.')
-                parts.append(alias_for(table) + '.' + col)
+                parts.append(_concat_part(alias_for(table) + '.' + col))
         return ('CONCAT_WS' if sep else 'CONCAT') + '(' + ', '.join(parts) + ')'
     forms = {'大写': 'upper({})', '转大写': 'upper({})', '小写': 'lower({})', '转小写': 'lower({})',
              '去空格': 'trim({})', '去首尾空格': 'trim({})', '去左空格': 'ltrim({})',
@@ -111,7 +115,7 @@ def resolve_field(f, ctx, report):
     if norm(tgt) == 'DT':
         return DT_VAR, 'sys', None
     if norm(tgt) == 'INTGRAID':
-        pk = [p for p in ctx['fields'] if norm(p.get('pk')) == 'Y']
+        pk = [p for p in ctx['fields'] if norm(p.get('pk')) in ('Y', '是')]
         if not pk:
             report['unresolved'].append('%s: intgraid 无主键字段可推导' % tgt)
             return '★UNRESOLVED_intgraid', 'unresolved', '找不到主键'
@@ -122,7 +126,7 @@ def resolve_field(f, ctx, report):
             cols.append('%s.%s' % (a, c))
         if len(cols) == 1:
             return cols[0], 'sys', None
-        return "concat_ws('^', %s)" % ', '.join(cols), 'sys', None
+        return "concat_ws('^', %s)" % ', '.join(_concat_part(c) for c in cols), 'sys', None
 
     if f.get('_skip'):
         return "''", 'skip', None
@@ -215,8 +219,8 @@ def build_sql(ws_name, ovw, sources, fields, main_alias, joins, exprs, report, a
         lines.append('-- 本脚本对 FS 做了 %d 处自动修正，见文件末尾体检报告' % len(report['fixed']))
     lines.append('')
 
-    layer = args.layer or ('dwd' if norm(ovw.get('table', '')).startswith('DWD') else 'ods')
-    lines.append('INSERT OVERWRITE TABLE ${%s}.%s' % (layer, ovw.get('table', '')))
+    layer = fs_check.target_layer(ovw['table'])
+    lines.append('INSERT OVERWRITE TABLE ${%s}.%s PARTITION (dt)' % (layer, ovw['table']))
     lines.append('SELECT')
 
     first = True
@@ -263,13 +267,14 @@ def build_sql(ws_name, ovw, sources, fields, main_alias, joins, exprs, report, a
         cols = COL_SELECT.get(j['alias'])
         if not cols:
             cols = auto_cols(j, fields, sources, main_alias)
-        dt_filter = ' WHERE dt = %s' % DT_VAR if fs_check._needs_dt(name) else ''
+        dt_filter = fs_check.source_where(sc, name, DT_VAR)
         lines.append('LEFT JOIN (SELECT %s FROM %s%s) %s ON %s'
                      % (cols, name, dt_filter, j['alias'], j['on_text']))
 
     lines.append('')
-    if fs_check._needs_dt(main_name):
-        lines.append('WHERE %s.dt = %s' % (main_alias, DT_VAR))
+    main_where = fs_check.source_where(main_src, main_name, DT_VAR, main_alias)
+    if main_where:
+        lines.append(main_where.strip())
     lines.append(';')
     return '\n'.join(lines)
 
@@ -438,7 +443,7 @@ def gen_one(fs_path, a, verbose=True, write_file=True):
     main_alias = fs['main_alias']
     joins = fs['joins']
 
-    if not fs['passed'] and not a.no_fs_gate:
+    if not fs['passed']:
         # 结构层就挂了：直接报完整清单并退出，不必再跑翻译（翻译只会产出半成品）
         if verbose:
             print_fs_audit(issues, fs['score'], a.fs_threshold, ws.title, fs_path)
@@ -447,7 +452,7 @@ def gen_one(fs_path, a, verbose=True, write_file=True):
         if verbose:
             print(gate_message(issues, fs['score'], a.fs_threshold))
         return finish(res)
-    # 结构缺到无法继续翻译时，即便 --no-fs-gate 也不能硬跑
+    # 缺少必要区块时不能继续翻译。
     if not fields or not sources or not ovw.get('table'):
         if verbose:
             print_fs_audit(issues, fs['score'], a.fs_threshold, ws.title, fs_path)
@@ -467,7 +472,7 @@ def gen_one(fs_path, a, verbose=True, write_file=True):
     if verbose:
         print_fs_audit(issues, score, a.fs_threshold, ws.title, fs_path)
 
-    if not passed and not a.no_fs_gate:
+    if not passed:
         res['status'] = 'blocked'
         res['msg'] = 'FS 体检未通过：评分 %d（阈值 %d）' % (score, a.fs_threshold)
         if verbose:
@@ -480,7 +485,7 @@ def gen_one(fs_path, a, verbose=True, write_file=True):
     sql += '\n' + '\n'.join(audit_footer(issues, score, a.fs_threshold, ws.title))
     if report['skipped']:
         sql += '\n-- 已忽略 %d 个字段，未取值：%s' % (len(report['skipped']), '、'.join(report['skipped']))
-    soft = bool(report['prefix_risk']) or not passed
+    soft = bool(report['prefix_risk'])
     res['sql'] = sql
 
     # GUI 模式只返回内存中的 SQL，不写桌面或任何输出目录。
@@ -612,8 +617,6 @@ def main():
     ap.add_argument('--layer', default='', help='dwd/dws/ads，默认按目标表名前缀判断')
     ap.add_argument('--fs-threshold', type=int, default=DEFAULT_GATE_THRESHOLD,
                     help='FS 体检评分阈值，达到即拒绝生成（默认 %d）' % DEFAULT_GATE_THRESHOLD)
-    ap.add_argument('--no-fs-gate', action='store_true',
-                    help='不因 FS 缺陷中止，仍然生成（仅用于"只想先看代码"，产物必为 .draft.sql）')
     a = ap.parse_args()
 
     # 无参数（PyCharm 直接点运行）→ 批量处理 FS输入 目录；传文件路径 → 只跑那一个

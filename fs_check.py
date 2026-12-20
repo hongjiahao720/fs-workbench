@@ -69,24 +69,36 @@ def norm(x):
     return re.sub(r'\s+', '', s(x)).upper()
 
 
+FIELD_NAMES = ('字段名称', '标准中文名称', '字段标准中文')
+
+
 def find_sheet(wb):
-    """优先 dwd-/dws-/ads- 开头的 sheet，否则取含『数据来源表』的第一个"""
-    for name in wb.sheetnames:
-        if name == ISSUE_SHEET:
-            continue
-        if re.match(r'^(dwd|dws|ads)[-_]', name, re.I):
-            return wb[name]
-    for ws in wb.worksheets:
-        if ws.title == ISSUE_SHEET:
-            continue
-        for r in range(1, min(ws.max_row, 20) + 1):
-            for c in range(1, min(ws.max_column, 6) + 1):
-                if '数据来源表' in s(ws.cell(row=r, column=c).value):
-                    return ws
-    for ws in wb.worksheets:
-        if ws.title != ISSUE_SHEET:
-            return ws
-    return wb.worksheets[0]
+    """命名、写回、体检共用表头定位。说明页的名称不作为选表依据。"""
+    auxiliary = {ISSUE_SHEET, '★待确认', '缺词根', '命名结果', 'FS体检'}
+    sheets = [ws for ws in wb.worksheets if ws.title not in auxiliary]
+    if len(sheets) == 1:
+        return sheets[0]
+    candidates = []
+    for ws in sheets:
+        for row in ws.iter_rows(values_only=True):
+            headers = {norm(v) for v in row if v}
+            if headers.intersection(FIELD_NAMES) and headers.intersection(
+                    ('英文名称', '标准英文字段名称', '字段标准', '标准字段名称', '来源字段')):
+                candidates.append(ws)
+                break
+    if len(candidates) == 1:
+        return candidates[0]
+    if candidates:
+        raise FsParseError('发现多个模型工作表（%s），请按模型拆分后再加工。'
+                           % '、'.join(ws.title for ws in candidates))
+    raise FsParseError('未找到模型工作表，请检查字段明细表头。工作表：' + '、'.join(wb.sheetnames))
+
+
+def overview_header(vals):
+    """概述表头仅凭列名也可识别，排除来源表和明细表头。"""
+    return ('序号' in vals and '英文表名' in vals
+            and any(k in vals for k in ('应用场景', '数据密级', '中文表名', '中文含义'))
+            and not any(k in vals for k in ('来源系统', '表别名', *FIELD_NAMES)))
 
 
 def locate_blocks(ws):
@@ -97,13 +109,12 @@ def locate_blocks(ws):
         joined = '|'.join(vals)
         if src is None and '来源系统' in joined:
             src = r
-        if fld is None and '字段名称' in joined and '序号' in joined:
+        if fld is None and any(k in vals for k in FIELD_NAMES) and '序号' in vals:
             fld = r
-        # 模型逻辑概述表头：必须同时有 序号 + 英文表名 + (应用场景|数据密级)
-        if (ovw is None and '序号' in joined and '英文表名' in joined
-                and ('应用场景' in joined or '数据密级' in joined)
-                and '字段名称' not in joined):
+        if ovw is None and overview_header(vals):
             ovw = r
+        if src and ovw and fld:
+            break
     return src, ovw, fld
 
 
@@ -147,6 +158,12 @@ def get(row_vals, header, *names):
 
 # ---------------------------------------------------------------- 解析
 
+FILTER_HEADERS = ('过滤条件', '筛选条件', '取数条件', '业务过滤', '业务过滤条件', 'WHERE')
+
+
+def filter_entries(vals, header):
+    return [(key, vals[header[key]]) for key in FILTER_HEADERS if key in header and vals[header[key]]]
+
 def parse_sources(ws, hdr_row):
     h = read_header(ws, hdr_row)
     phys_col = detect_physical_col(ws, hdr_row, h)
@@ -167,6 +184,7 @@ def parse_sources(ws, hdr_row):
             'cn': get(vals, h, '中文含义'),
             'sys': get(vals, h, '来源系统'),
             'note': get(vals, h, '备注'),
+            'filters': filter_entries(vals, h),
             'load': get(vals, h, '入湖方式'),
         })
         r += 1
@@ -180,15 +198,17 @@ def parse_overview(ws, hdr_row):
         vals = {c: s(ws.cell(row=r, column=c).value) for c in range(1, ws.max_column + 1)}
         # 区块在「模型逻辑详情」表头处结束；不截断会把下一块的表头当成目标表名
         blob = '|'.join(norm(v) for v in vals.values() if v)
-        if '字段名称' in blob or '来源系统' in blob:
+        if any(k in vals.values() for k in FIELD_NAMES) or '来源系统' in blob:
             break
         en = get(vals, h, '英文表名')
         if en:
             return {
+                'row': r,
                 'table': en,
-                'cn': get(vals, h, '中文含义'),
+                'cn': get(vals, h, '中文表名', '中文含义'),
                 'scene': get(vals, h, '应用场景'),
                 'note': get(vals, h, '备注'),
+                'filters': filter_entries(vals, h),
                 'freq': get(vals, h, '时效性要求'),
             }
         r += 1
@@ -229,13 +249,13 @@ def parse_fields(ws, hdr_row):
         if '来源系统' in blob or ('表别名' in blob and '字段名称' not in blob):
             break
         col = vals.get(en_col, '') if en_col else get(vals, h, '英文名称', '标准英文字段名称')
-        row_has = any(vals.get(h.get(k)) for k in ('序号', '字段名称', '来源表', '来源字段'))
+        row_has = any(vals.get(h.get(k)) for k in ('序号', *FIELD_NAMES, '来源表', '来源字段'))
         if not col and not row_has:
             break
         out.append({
             'row': r,
             'seq': get(vals, h, '序号'),
-            'cn': get(vals, h, '字段名称', '标准中文名称'),
+            'cn': get(vals, h, *FIELD_NAMES),
             'tgt': col,
             'pk': get(vals, h, '主键'),
             'getway': get(vals, h, '获取方式'),
@@ -245,6 +265,7 @@ def parse_fields(ws, hdr_row):
             'biz': get(vals, h, '业务逻辑'),
             'on': get(vals, h, '关联关系'),
             'note': get(vals, h, '备注'),
+            'filters': filter_entries(vals, h),
         })
         r += 1
     return out
@@ -263,8 +284,51 @@ def issue(issues, level, where, what, fix):
     issues.append({'level': level, 'where': where, 'what': what, 'fix': fix})
 
 
+_CONDITION = re.compile(
+    r'过滤|筛选|[只仅](?:取|保留|选|含)|排除|剔除|去重|取最新|取第一|取最大|取最小|分组汇总|汇总计算|聚合|'
+    r'等于|大于|小于|非空|不为空|[=＝<>≤≥≠]|\b(?:where|having|distinct|row_number|group\s+by|is\s+null|is\s+not\s+null|in\s*\(|like\b)',
+    re.I)
+_SOURCE_EQUALITY = re.compile(
+    r"(?:(?:过滤(?:条件)?|筛选(?:条件)?|仅保留|只保留|仅取|只取|WHERE)\s*[:：]?\s*)?"
+    r"(?:([A-Za-z_][A-Za-z_0-9]*)\.)?([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(?:'([\w .:/+-]*)'|([0-9]+))", re.I)
+
+
+def audit_filters(sources, ovw, fields, aliases, issues):
+    """只将明确绑定在来源表行上的单列等值下推，其他业务条件禁止静默忽略。"""
+    fix = "在对应「数据来源表」行的备注填写单个等值条件，如 过滤：ACTIVE='1'。复杂条件需人工核实。"
+    for source in sources:
+        entries = list(source['filters'])
+        if _CONDITION.search(source['note']):
+            entries.append(('备注', source['note']))
+        for label, text in entries:
+            alias = source['alias']
+            m = _SOURCE_EQUALITY.fullmatch(text)
+            if (not m or (m[1] and norm(m[1]) != norm(alias)) or norm(m[2]) == 'DT'
+                    or alias not in aliases or len(entries) != 1):
+                issue(issues, LEVEL_BLOCK, '第%d行 来源表 %s %s' % (source['row'], alias, label),
+                      '无法将该条件安全应用到本行取数和膨胀检查：' + text[:80], fix)
+                continue
+            source['predicate'] = "%s = '%s'" % (m[2], m[3] if m[3] is not None else m[4])
+
+    for item in [ovw, *fields]:
+        if not item:
+            continue
+        entries = list(item['filters'])
+        for key, label in (('note', '备注'), ('scene', '应用场景'), ('freq', '时效性要求'), ('getway', '获取方式')):
+            if _CONDITION.search(item.get(key, '')):
+                entries.append((label, item[key]))
+        for label, text in entries:
+            issue(issues, LEVEL_BLOCK, '第%d行 %s %s' % (item['row'], item.get('tgt', '模型概述'), label),
+                  '该处的业务条件无法自动应用：' + text[:80], fix)
+
+
+def target_layer(table):
+    prefix = table.lower().partition('_')[0]
+    return {'dwd': 'dwd', 'dws': 'dws', 'ads': 'ads', 'dim': 'dwd'}.get(prefix)
+
+
 def audit_fs_structure(ws, ws_name, sources, fields, ovw, threshold,
-                       src_hdr_row=None, fld_hdr_row=None):
+                       src_hdr_row=None, fld_hdr_row=None, layer=None):
     """阶段一：解析完就查——这些错误会导致生成的 SQL 必然错或必然跑不了"""
     issues = []
 
@@ -286,11 +350,16 @@ def audit_fs_structure(ws, ws_name, sources, fields, ovw, threshold,
     if not tgt:
         issue(issues, LEVEL_BLOCK, '『模型逻辑概述』区块',
               '目标表名为空，无法生成 INSERT 目标表', '在该区块的「英文表名」里填目标表名，如 dwd_xxx_df')
-    elif not re.match(r'^(dwd|dws|ads)_', tgt, re.I):
-        issue(issues, LEVEL_WARN, '目标表 %s' % tgt,
-              '目标表名不以 dwd_/dws_/ads_ 开头，库名参数会按层猜，可能写错库',
-              '确认表名规范；若属 dwt_/dim_ 等其它层，用 --layer 显式指定')
-    elif not tgt.startswith('dim_'):
+    elif not target_layer(tgt) or not re.fullmatch(r'[a-z]+_[a-z0-9_]+', tgt, re.I):
+        issue(issues, LEVEL_BLOCK, '目标表 %s' % tgt, '无法确定目标表和写入库',
+              '填写以 dwd_、dws_、ads_ 或 dim_ 开头的英文表名，不带库名')
+    elif layer and layer.lower() != target_layer(tgt):
+        issue(issues, LEVEL_BLOCK, '目标表 %s' % tgt, '指定库 %s 与目标层不一致' % layer,
+              '使用目标库 %s 或取消手工指定' % target_layer(tgt))
+    elif tgt.lower().startswith('dws_') and tgt.lower().endswith('_mi'):
+        issue(issues, LEVEL_BLOCK, '目标表 %s' % tgt, '月表不适用按日 dt 分区的生成模板',
+              '核对目标表 DDL 与月度写入范围，按真实分区单独开发')
+    elif not tgt.lower().startswith('dim_'):
         try:
             import fs_model_name as _FMN
             _codes = {d['code'].lower() for d in _FMN.load_domains()}
@@ -348,10 +417,14 @@ def audit_fs_structure(ws, ws_name, sources, fields, ovw, threshold,
             issue(issues, LEVEL_WARN, loc, '缺少中文名称，生成的注释会是空的',
                   '补「字段名称」（中文），便于后期维护')
         # 取数信息完整度（系统字段除外）
-        if norm(f['tgt']) in ('INS_DT', 'DT', 'INTGRAID'):
+        if norm(f['tgt']) == 'DT':
+            issue(issues, LEVEL_BLOCK, loc, '工作台会自动在末列生成分区列 dt，重复写入将导致列错位',
+                  '按目标表 DDL 核实分区，模型明细仅填写非分区列')
+            continue
+        if norm(f['tgt']) in ('INS_DT', 'INTGRAID'):
             continue
         if f['getway'] == '暂不处理':
-            if f['src_table'] or f['src_col'] or f['calc'] or f['biz'] or norm(f['pk']) == 'Y':
+            if f['src_table'] or f['src_col'] or f['calc'] or f['biz'] or norm(f['pk']) in ('Y', '是'):
                 issue(issues, LEVEL_BLOCK, loc, '暂不处理与来源、计算逻辑或主键冲突',
                       '确认是否取数，暂不处理的非主键字段只在备注写原因')
             else:
@@ -402,15 +475,15 @@ def audit_fs_structure(ws, ws_name, sources, fields, ovw, threshold,
                   '缺少「表别名」，无法在关联关系里引用', '补一个字母别名，如 A / B / C')
             continue
         if not re.match(r'^[A-Za-z][A-Za-z0-9_]*$', sc['alias']):
-            issue(issues, LEVEL_MAJOR, loc,
+            issue(issues, LEVEL_BLOCK, loc,
                   '表别名不是合法标识符（含空格/中文/符号），生成的 SQL 会语法错',
                   '改成纯字母开头、只含字母数字下划线的别名')
-        if sc['alias'] in seen_alias:
+        if norm(sc['alias']) in seen_alias:
             issue(issues, LEVEL_BLOCK,
                   '第%d行 %s（别名 %s）' % (sc['row'], sc['en_name'] or '(无名表)', sc['alias']),
-                  '表别名与第%d行重复，两张表抢同一个别名，join 会串行' % seen_alias[sc['alias']],
+                  '表别名与第%d行重复，两张表抢同一个别名，join 会串行' % seen_alias[norm(sc['alias'])],
                   '改成不同别名；同表用两次时要写 C1/C2 这种区分')
-        seen_alias[sc['alias']] = sc['row']
+        seen_alias[norm(sc['alias'])] = sc['row']
         if not sc['en_name']:
             issue(issues, LEVEL_MAJOR, '第%d行 别名 %s' % (sc['row'], sc['alias']),
                   '缺「英文表名」，字段的「来源表」无法指向它', '补英文表名')
@@ -523,10 +596,10 @@ def audit_fs_structure(ws, ws_name, sources, fields, ovw, threshold,
         rest = f.get('_on_rest') or []
         if not rest:
             continue
-        issue(issues, LEVEL_MAJOR, '第%d行 %s 关联关系' % (f['row'], f['tgt']),
+        issue(issues, LEVEL_BLOCK, '第%d行 %s 关联关系' % (f['row'], f['tgt']),
               '「%s」既不是「别名.列」也不是「表名-列」，无法换算成 join 条件，已从该 join 中剔除；'
               '缺这个条件会关联到错误的行' % re.sub(r'\s*\n\s*', ' / ', ' ; '.join(rest))[:60],
-              '改成来源表里真实存在的 列，如 D.WERKS=E.WERKS；若它引用的是另一个字段的计算结果，写上该字段的来源列')
+              "关联键写成 A.ID=B.ID。单表等值过滤请移到对应来源表的备注，如 过滤：ACTIVE='1'")
 
     if sources:
         unknown = sorted(a for a in ref_aliases if a not in legal)
@@ -983,31 +1056,13 @@ def _needs_dt(full_name):
     return not tbl.endswith('_di')
 
 
-def _dt_filter(alias, full_name, cfg):
-    """返回该表的分区过滤子句；不需要时返回空串"""
-    if not _needs_dt(full_name):
-        return ''
-    return '%s.dt = %s' % (alias, cfg.dt_lit)
-
-
-def _where_dt(alias, full_name, cfg):
-    """WHERE 段：需要 dt 就带上，否则用 1=1 占位"""
-    f = _dt_filter(alias, full_name, cfg)
-    return f if f else '1 = 1'
-
-
-def _sub_select(cols, full_name, cfg):
-    """派生表：_df 加分区过滤，_di 不加；派生表内部只能写裸 dt（别名在外层才可见）"""
-    if _needs_dt(full_name):
-        return 'SELECT %s FROM %s WHERE dt = %s' % (cols, full_name, cfg.dt_lit)
-    return 'SELECT %s FROM %s' % (cols, full_name)
-
-
-def _with_base(main_name, cfg):
-    """§1 的 base CTE：从主表取基线行数；CTE 内部无别名，只能写裸 dt"""
-    if _needs_dt(main_name):
-        return '    SELECT COUNT(*) AS n FROM %s WHERE dt = %s' % (main_name, cfg.dt_lit)
-    return '    SELECT COUNT(*) AS n FROM %s' % main_name
+def source_where(source, full_name, dt, alias=''):
+    """Hive 与膨胀检查共用同一组筛选条件。派生表和基线 CTE 不带外层别名。"""
+    parts = ['dt = %s' % dt] if _needs_dt(full_name) else []
+    if source.get('predicate'):
+        parts.append(source['predicate'])
+    prefix = alias + '.' if alias else ''
+    return ' WHERE ' + ' AND '.join(prefix + p for p in parts) if parts else ''
 
 
 def build_check_sql(fs, cfg):
@@ -1063,8 +1118,9 @@ def build_check_sql(fs, cfg):
             sec0.append("       , SUM(IF(%s.%s IS NULL OR TRIM(CAST(%s.%s AS STRING)) = '', 1, 0)) AS %s_%s_null_rows"
                         % (a, c, a, c, a, c))
     sec0.append('FROM %s %s' % (main_name, main_alias))
-    if _dt_filter(main_alias, main_name, cfg):
-        sec0.append('WHERE %s' % _dt_filter(main_alias, main_name, cfg))
+    main_where = source_where(main_src, main_name, cfg.dt_lit, main_alias).strip()
+    if main_where:
+        sec0.append(main_where)
     sec0.append(';')
     sec0.append('')
 
@@ -1084,12 +1140,12 @@ def build_check_sql(fs, cfg):
             notes.append('join %s 的 ON 里取不到右表列（%s），已跳过 §1/§2'
                          % (j['alias'], j['on_text']))
             continue
-        usable.append((j, name, rk))
+        usable.append((j, name, rk, source_where(sc, name, cfg.dt_lit)))
 
     # ---- §1 fanout / match_rate（默认档）
     if not cfg.quick and usable:
         body = []
-        for idx, (j, name, rk) in enumerate(usable, 1):
+        for j, name, rk, right_where in usable:
             cols = ', '.join(rk)
             match_cond = ' AND '.join('%s.%s IS NOT NULL' % (j['alias'], c) for c in rk)
             body.append(
@@ -1100,21 +1156,21 @@ def build_check_sql(fs, cfg):
                 "       ROUND(SUM(IF(%s, 1, 0)) * 1.0 / NULLIF(COUNT(*), 0), 3) AS match_rate\n"
                 "FROM %s %s\n"
                 "CROSS JOIN base\n"
-                "LEFT JOIN (%s) %s\n"
+                "LEFT JOIN (SELECT %s FROM %s%s) %s\n"
                 "       ON %s\n"
-                "WHERE %s\n"
+                "%s\n"
                 "GROUP BY base.n"
                 % (j['alias'], j['on_text'].replace("'", "''"), match_cond, match_cond,
-                   main_name, main_alias, _sub_select(cols, name, cfg),
+                   main_name, main_alias, cols, name, right_where,
                    j['alias'], j['on_text'],
-                   _where_dt(main_alias, main_name, cfg)))
+                   main_where or 'WHERE 1 = 1'))
         sec1 = ['-- ============================================================',
                 '-- §1 逐 join 膨胀与命中率',
                 '--    fanout     = joined_rows / base_rows   >1 说明这个 join 放大了行数',
                 '--    match_rate = matched_rows / joined_rows  偏低说明关联条件或取值格式对不上',
                 '-- ============================================================',
                 'WITH base AS (',
-                _with_base(main_name, cfg),
+                '    SELECT COUNT(*) AS n FROM %s%s' % (main_name, source_where(main_src, main_name, cfg.dt_lit)),
                 ')']
         sec1.append('\nUNION ALL\n'.join(body))
         sec1.append(';')
@@ -1124,17 +1180,17 @@ def build_check_sql(fs, cfg):
 
     # ---- §2 右表键重复度
     seen_dup = {}
-    for j, name, rk in usable:
-        k = (name, tuple(norm(c) for c in rk))
+    for j, name, rk, right_where in usable:
+        k = (name, tuple(norm(c) for c in rk), right_where)
         if k not in seen_dup:
-            seen_dup[k] = (j, name, rk)
+            seen_dup[k] = (j, name, rk, right_where)
     sec2 = []
     if seen_dup:
         sec2 = ['-- ============================================================',
                 '-- §2 右表 join 键重复度：只列重复的键（空结果 = 该键唯一，join 不会放大）',
                 '-- ============================================================']
         blocks = []
-        for j, name, rk in seen_dup.values():
+        for j, name, rk, right_where in seen_dup.values():
             cols = ', '.join(rk)
             blocks.append(
                 "SELECT '%s' AS join_alias, '%s' AS key_cols,\n"
@@ -1147,7 +1203,7 @@ def build_check_sql(fs, cfg):
                 "    HAVING COUNT(*) > 1\n"
                 ") t"
                 % (j['alias'], cols, cols, name,
-                   ('    WHERE dt = %s\n' % cfg.dt_lit) if _needs_dt(name) else '',
+                   ('   %s\n' % right_where) if right_where else '',
                    cols))
         sec2.append('\nUNION ALL\n'.join(blocks))
         sec2.append(';')
@@ -1197,7 +1253,7 @@ def load_fs(path, threshold=None, dt=None, quick=False, catalog='hive_catalog_hm
             '  该 sheet 前 25 行实际内容：\n%s\n'
             '排查：\n'
             '  ① 上面「文件」是不是你想跑的那一个？\n'
-            '  ② 选中的 sheet 是模型那段吗（改名带 dwd-/dws- 前缀可自动识别）？\n'
+            '  ② 选中的工作表是否包含完整的模型明细？\n'
             '  ③ 表头文字有没有被改动/加空格（必须是「来源系统」「序号」「字段名称」）'
             % ('  和 '.join(miss), path, ws.title, len(wb.sheetnames),
                wb.sheetnames, '\n'.join(dump)))
@@ -1217,10 +1273,8 @@ def load_fs(path, threshold=None, dt=None, quick=False, catalog='hive_catalog_hm
         report['unresolved'].append(
             '第%d行 %s: 关联关系里的「%s」不在『数据来源表』中，无法换算成别名' % (row, tgt, tbl))
 
-    issues = audit_fs_structure(ws, ws.title, sources, fields, ovw, threshold, sr, fr)
+    issues = audit_fs_structure(ws, ws.title, sources, fields, ovw, threshold, sr, fr, layer)
     report['skipped'] = [f["cn"] or f["tgt"] for f in fields if f.get("_skip")]
-    passed, score = fs_gate(issues, threshold)
-
     main_alias, tbl2raw, inst, joins = None, {}, {}, []
     # 结构层挂了也照常算 join 规划：检查 SQL 只依赖关联关系，不依赖字段能否翻译，
     # 早一点把「哪张维表会放大行数」暴露出来更有用
@@ -1230,6 +1284,8 @@ def load_fs(path, threshold=None, dt=None, quick=False, catalog='hive_catalog_hm
         except Exception as e:
             report['unresolved'].append('join 规划失败：%s' % e)
 
+    audit_filters(sources, ovw, fields, {main_alias, *(j['raw'] for j in joins)}, issues)
+    passed, score = fs_gate(issues, threshold)
     return {
         'path': path,
         'ws': ws,
@@ -1250,7 +1306,7 @@ def load_fs(path, threshold=None, dt=None, quick=False, catalog='hive_catalog_hm
     }
 
 
-class FsParseError(Exception):
+class FsParseError(ValueError):
     pass
 
 

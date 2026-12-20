@@ -1,11 +1,14 @@
 """AI 助手与知识库页面。网络和检索在工作线程中运行。"""
+from difflib import SequenceMatcher
 import json
 import os
 import re
 import fs_theme as theme
 from PySide6 import QtWidgets as W
-from PySide6.QtCore import QThread, Signal, Qt, QSettings
+from PySide6.QtCore import QThread, Signal, Qt, QSettings, QSize
+from PySide6.QtGui import QColor, QTextCursor, QTextFormat
 from agent_panel import AgentPanel
+from library_ui import Library
 import studio_sql
 import fs_ai
 import fs_agent as agent
@@ -64,7 +67,7 @@ def ask(task, messages, path, settings, extra, snapshot=None):
     history = [{k:m[k] for k in ('role','content')} for m in messages[:-1]]
     task.inputs = source,ddl,dialect
     result = studio_sql.run(task,source,ddl,dialect,question,settings.get('thinking','快速'),
-                            history,fs_text,style,assistant=True,blocked=blocked,fs_name=os.path.basename(path))
+                            history,fs_text,style,assistant=True,blocked=blocked,fs_name=path)
     if task.isInterruptionRequested():
         return
     answer,code,refs = result
@@ -89,6 +92,57 @@ def pane(layout,width=0):
     return box(w,True,(14,16,14,16),10)
 
 
+class SqlComparison(W.QWidget):
+    """并排列出对齐后的脚本行，只读预览，原稿不经此控件写回。"""
+    def __init__(self, old, new):
+        super().__init__()
+        a, b = old.splitlines(), new.splitlines()
+        rows = [[], []]
+        changes = [[], []]
+        for kind, i, j, k, l in SequenceMatcher(None,a,b).get_opcodes():
+            for offset in range(max(j-i,l-k)):
+                for col, (lines,start,end,sign) in enumerate(((a,i,j,'−'),(b,k,l,'+'))):
+                    pos = start+offset
+                    marker = ' '
+                    if kind!='equal' and pos<end:
+                        changes[col].append(len(rows[col]))
+                        marker = sign
+                    rows[col].append(f'{pos+1:>3} {marker} {lines[pos]}' if pos<end else '')
+        self.added, self.removed = len(changes[1]), len(changes[0])
+        split = box(self,gap=1)
+        bars = []
+        for col, (name, color) in enumerate((('当前版本','#d63245'),('建议版本','#079768'))):
+            panel = box(None,True,gap=2)
+            split.addLayout(panel,1)
+            panel.addWidget(label(name,12,MUTED))
+            view = W.QPlainTextEdit()
+            view.setReadOnly(True)
+            view.setLineWrapMode(W.QPlainTextEdit.NoWrap)
+            view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+            theme.style(view,'QPlainTextEdit {background:white;color:#17233c;font:13px Consolas,"Microsoft YaHei UI";border:1px solid #e1e8f1;padding:2px;border-radius:4px;} QScrollBar::handle:horizontal:disabled {background:transparent;}')
+            view.setPlainText('\n'.join(rows[col]))
+            marks = []
+            tint = QColor(color)
+            tint.setAlpha(36)
+            for row in changes[col]:
+                mark = W.QTextEdit.ExtraSelection()
+                mark.cursor = QTextCursor(view.document().findBlockByNumber(row))
+                mark.format.setBackground(tint)
+                mark.format.setProperty(QTextFormat.FullWidthSelection,True)
+                marks.append(mark)
+            view.setExtraSelections(marks)
+            panel.addWidget(view,1)
+            bars.append(view.verticalScrollBar())
+        bars[0].valueChanged.connect(bars[1].setValue)
+        bars[1].valueChanged.connect(bars[0].setValue)
+        self.scroll = bars[0]
+        self.first = max(0,min((group[0] for group in changes if group),default=0)-2)
+
+    def showEvent(self,event):
+        super().showEvent(event)
+        self.scroll.setValue(self.first)
+
+
 class Assistant(W.QWidget,AgentPanel):
     def __init__(self, host):
         super().__init__()
@@ -102,12 +156,14 @@ class Assistant(W.QWidget,AgentPanel):
         self.extra = ''
         self.reset_context()
         layout = box(self,gap=0)
-        side = pane(layout,220)
-        theme.style(side.parentWidget(), 'QFrame#sidebar {background:#f7f8fa;border:none;} QListWidget::item:selected {background:#e6e9ee;color:#191b20;} QPushButton#primary {background:#2563eb;color:white;border-radius:13px;}')
+        side = pane(layout,218)
+        theme.style(side.parentWidget(), 'QFrame#sidebar {background:#f6f9fe;border-right:1px solid #dee6f2;} QListWidget::item:selected {background:#deebff;color:#1850ab;} QPushButton#primary {background:#2563eb;color:white;border-radius:7px;}')
         new = button('＋ 新建对话',self.new)
         new.setObjectName('primary')
         side.addWidget(new)
         self.filter = W.QLineEdit()
+        self.filter.addAction(icon('search',MUTED),W.QLineEdit.LeadingPosition)
+        self.filter.setClearButtonEnabled(True)
         self.filter.setPlaceholderText('搜索对话或文件')
         side.addWidget(self.filter)
         side.addWidget(label('最近对话',12,MUTED,True))
@@ -117,7 +173,8 @@ class Assistant(W.QWidget,AgentPanel):
         side.addWidget(self.list,1)
         self.list.itemClicked.connect(self.open_chat)
         self.filter.textChanged.connect(self.refresh)
-        side.addWidget(button('删除当前对话',self.delete))
+        self.delete_button = button('删除当前对话',self.delete,'trash',True)
+        side.addWidget(self.delete_button)
         center = W.QFrame()
         layout.addWidget(center,1)
         self.style_panel(center)
@@ -125,18 +182,18 @@ class Assistant(W.QWidget,AgentPanel):
         head = box(None,gap=8)
         outer.addLayout(head)
         mark = label('')
-        mark.setPixmap(icon('layers','#518afa').pixmap(20,20))
+        mark.setPixmap(icon('star','#518afa').pixmap(20,20))
         head.addWidget(mark)
         self.title = label('AI 助手',16,'#202124',True)
         self.title.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
         head.addWidget(self.title,1)
-        self.unlink = button('取消关联',self.detach,flat=True)
-        head.addWidget(self.unlink)
-        toggle = button('任务记录',flat=True)
+        head.addWidget(button('返回 SQL 工作区',self.go_studio,'open',True))
+        toggle = button('上下文',symbol='panel',flat=True)
+        theme.style(toggle,'QPushButton:checked {background:#edf5ff;color:#1850ab;}')
         toggle.setCheckable(True)
         head.addWidget(toggle)
         column = W.QWidget()
-        column.setMaximumWidth(840)
+        column.setMaximumWidth(930)
         column.setSizePolicy(W.QSizePolicy.Expanding,W.QSizePolicy.Expanding)
         centered = box(None,gap=0)
         centered.addStretch()
@@ -161,9 +218,12 @@ class Assistant(W.QWidget,AgentPanel):
             quick.addWidget(btn)
             self.shortcuts.append(btn)
         quick.addStretch()
-        quick.addWidget(button('关联 FS',self.attach,'add',True))
-        quick.addWidget(button('关联当前 SQL',self.attach_sql,'file',True))
-        quick.addWidget(button('维护规则',self.propose,'book',True))
+        attach_menu = button('关联',symbol='add',flat=True)
+        menu = W.QMenu(attach_menu)
+        menu.addAction('关联 FS',self.attach)
+        menu.addAction('关联当前 SQL',self.attach_sql)
+        attach_menu.setMenu(menu)
+        quick.addWidget(attach_menu)
         self.preferences = QSettings(os.path.join(os.path.dirname(fs_ai.config_path()),'chat.ini'),QSettings.IniFormat)
         self.composer(mid,self.preferences,self.preferences.value('thinking','快速'),self.send)
         self.attachment = W.QFrame()
@@ -173,9 +233,9 @@ class Assistant(W.QWidget,AgentPanel):
         self.badge = label('XLSX',12,'#08774c',True)
         attach.addWidget(self.badge)
         self.attachment_name = label('',13,INK,True)
-        self.attachment_name.setWordWrap(True)
+        self.attachment_name.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
         attach.addWidget(self.attachment_name,1)
-        attach.addWidget(label('已关联 FS',12,'#08774c'))
+        attach.addWidget(label('已关联',12,'#08774c'))
         remove = button('×',self.detach,flat=True)
         remove.setToolTip('取消关联并新建对话')
         attach.addWidget(remove)
@@ -183,52 +243,147 @@ class Assistant(W.QWidget,AgentPanel):
         self.thinking = self.effort
         self.thinking.currentTextChanged.connect(lambda v:self.preferences.setValue('thinking',v))
         self.input.setPlaceholderText('询问知识库、分析 FS，或输入「记住：具体规则」生成预览')
-        right = pane(layout,255)
+        right = pane(layout,262)
+        right.setSpacing(7)
         self.panel = right.parentWidget()
+        self.panel.setObjectName('contextPanel')
+        theme.style(self.panel, """
+            QFrame#contextPanel {background:#f8fafc;border-left:1px solid #dee6f2;}
+            QListWidget#files::item {background:white;border:1px solid #dfe6ef;border-radius:7px;padding:7px;}
+            QTabBar::tab {font-size:13px;padding:7px 8px;margin-right:3px;}
+            QTabWidget::pane {border:0;background:transparent;}
+            QPlainTextEdit {background:transparent;font-size:13px;padding:4px;border:none;}
+            QPushButton {font-size:13px;padding:4px 7px;}
+        """)
         toggle.toggled.connect(self.panel.setVisible)
         self.toggle = toggle
-        self.panel.hide()
-        right.addWidget(label('本次任务',16,INK,True))
-        self.file = label('未关联 FS',13,BLUE)
-        self.file.setWordWrap(True)
+        toggle.setChecked(True)
+        top = box(None,gap=2)
+        right.addLayout(top)
+        top.addWidget(label('本次上下文',16,INK,True),1)
+        self.unlink = button('取消关联',self.detach,flat=True)
+        self.unlink.setToolTip('取消所有关联并新建对话，保留输入内容')
+        top.addWidget(self.unlink)
+        self.file = label('',13,MUTED,True)
         right.addWidget(self.file)
+        self.files = W.QListWidget()
+        self.files.setObjectName('files')
+        self.files.setIconSize(QSize(18,18))
+        self.files.setSelectionMode(W.QAbstractItemView.NoSelection)
+        self.files.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.files.setTextElideMode(Qt.ElideMiddle)
+        right.addWidget(self.files)
+        self.no_files = label('关联工作台中的 FS 或 SQL 后，可在这里核对文件。',13,MUTED)
+        self.no_files.setWordWrap(True)
+        right.addWidget(self.no_files)
+        links = box(None,gap=6)
+        right.addLayout(links)
+        for title,slot in (('关联 FS',self.attach),('关联当前 SQL',self.attach_sql)):
+            btn = button(title,slot,'add')
+            btn.setToolTip('新建关联对话，保留当前输入。关联 SQL 时一并带入该脚本已有的 FS 和 DDL。')
+            links.addWidget(btn,1)
+        self.context_tabs = W.QTabWidget()
+        right.addWidget(self.context_tabs,1)
+        self.references = W.QListWidget()
+        self.references.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.references.itemActivated.connect(self.open_reference)
+        self.context_tabs.addTab(self.references,'参考依据')
         self.refs = W.QPlainTextEdit()
         self.refs.setReadOnly(True)
-        right.addWidget(self.refs,1)
-        self.export = button('导出 AI SQL 草稿',self.save_sql)
-        self.to_studio = button('在 SQL 工作区编辑',self.edit_sql)
-        right.addWidget(self.to_studio)
-        right.addWidget(self.export)
-        self.to_workbench = button('将草稿带回工作台',self.apply_sql)
-        right.addWidget(self.to_workbench)
-        right.addWidget(label('知识库维护',15,INK,True))
-        right.addWidget(button('生成修改预览',self.propose))
-        right.addWidget(button('查询知识库 / 撤销',lambda:host.pages.setCurrentWidget(self.library)))
-        self.library = W.QWidget()
-        theme.style(self.library, self.theme_source)
-        kb = box(self.library,True,(28,20,28,20))
-        kb.addWidget(label('知识库   /   本地检索',18,INK,True))
-        kb.addWidget(label(str(agent.ROOT)+'    ·    当前命名库  '+host.home,13,MUTED))
-        self.query = W.QLineEdit()
-        self.query.setPlaceholderText('输入术语、表名或开发规范关键词，按 Enter 搜索')
-        self.query.returnPressed.connect(self.search)
-        kb.addWidget(self.query)
-        self.hits = W.QPlainTextEdit()
-        self.hits.setReadOnly(True)
-        kb.addWidget(self.hits,2)
-        kb.addWidget(label('规则修改记录    ·    双击查看详情',15,INK,True))
-        self.changes = W.QListWidget()
-        self.changes.itemDoubleClicked.connect(lambda item:W.QMessageBox.information(self,'修改详情',item.toolTip()))
-        kb.addWidget(self.changes,1)
-        kb.addWidget(button('撤销选中的修改',self.undo))
+        self.context_tabs.addTab(self.refs,'任务记录')
+        drafts = box(None,gap=5)
+        right.addLayout(drafts)
+        self.export = button('导出 SQL 草稿',self.save_sql)
+        self.to_workbench = button('带回工作台',self.apply_sql)
+        drafts.addWidget(self.export)
+        drafts.addWidget(self.to_workbench)
+        guard = label('修改前确认\nSQL 建议需确认后才会应用，保存仍由你决定。',13,BLUE)
+        guard.setWordWrap(True)
+        theme.style(guard,'background:#edf5ff;color:#1850ab;border-radius:8px;padding:10px;font-size:13px;')
+        right.addWidget(guard)
+        rules = box(None,gap=4)
+        right.addLayout(rules)
+        rules.addWidget(button('维护规则',self.propose,'gear',True))
+        rules.addWidget(button('知识库 / 撤销',lambda:host.pages.setCurrentWidget(self.library),'book',True))
+        self.library = Library(self)
         self.refresh()
         self.show_chat()
 
+    def showEvent(self,event):
+        super().showEvent(event)
+        self.update_files()
+        if self.sent_proposal and self.link_alive() and self.linked.proposal is not self.sent_proposal:
+            # 工作区已处理该建议。历史对话保留，避免再次显示待确认按钮。
+            self.sent_proposal = None
+            self.code = ''
+            self.show_draft()
+            if not self.job:
+                self.render_history()
+
+    def go_studio(self):
+        if self.linked is not None and self.link_alive():
+            self.host.studio.tabs.setCurrentWidget(self.linked)
+        self.host.pages.setCurrentWidget(self.host.studio)
+
+    def update_files(self):
+        self.files.clear()
+        linked = self.linked is not None
+        active = linked and self.link_alive()
+        def item(name,tip,symbol,color):
+            entry = W.QListWidgetItem(icon(symbol,color),name,self.files)
+            entry.setToolTip(tip)
+        if active:
+            d = self.linked
+            item(d.title,str(d.path or d.title)+'  ·  '+d.dialect,'terminal',BLUE)
+        elif linked:
+            item('脚本已关闭，请重新关联','原稿不可用','warn','#b96708')
+        if self.path:
+            item(os.path.basename(self.path),self.path,'file','#079768')
+        if active and d.ddl.strip():
+            item('表结构 DDL',f'来自当前脚本，共 {len(d.ddl.splitlines())} 行','grid','#7944dc')
+        count = self.files.count()
+        self.file.setText(f'关联文件   {count}')
+        self.files.ensurePolished()
+        self.files.setFixedHeight(sum(self.files.sizeHintForRow(i) for i in range(count)))
+        self.files.setVisible(bool(count))
+        self.no_files.setVisible(not count)
+        self.unlink.setVisible(bool(count))
+        title = self.linked.title if active else os.path.basename(self.path)
+        self.attachment.setVisible(bool(title))
+        self.attachment_name.setText(title)
+        self.badge.setText('SQL' if active else os.path.splitext(self.path)[1].lstrip('.').upper())
+        self.attachment.setToolTip(self.path or title)
+        topic = self.history[0]['content'].partition('\n')[0] if self.history else title or '新对话'
+        self.title.setText(self.title.fontMetrics().elidedText(topic,Qt.ElideRight,205))
+        self.title.setToolTip(topic)
+
+    def set_references(self,names):
+        self.references.clear()
+        for name in names:
+            path = agent.Path(self.host.home)/name if name==fs_ai.DEV_RULE_FILE else agent.ROOT/name
+            local = path in self.library.files
+            entry = W.QListWidgetItem(path.name if local else name,self.references)
+            if local:
+                entry.setData(Qt.UserRole,path)
+                entry.setIcon(icon('book',BLUE))
+            entry.setToolTip(('双击在知识库中查看\n' if local else '')+name)
+        if not names:
+            empty = W.QListWidgetItem('检索到的文档将在这里显示',self.references)
+            empty.setFlags(Qt.NoItemFlags)
+        self.context_tabs.setCurrentIndex(0)
+
+    def open_reference(self,item):
+        path = item.data(Qt.UserRole)
+        if path and self.library.open_file(path):
+            self.host.pages.setCurrentWidget(self.library)
+
     def refresh(self):
+        self.delete_button.setEnabled(self.chat_id is not None)
         self.list.clear()
         like = '%'+self.filter.text()+'%'
         for k,title,path,stamp in self.db.execute('SELECT id,title,path,updated FROM chats WHERE title LIKE ? OR path LIKE ? OR history LIKE ? ORDER BY updated DESC,id DESC',(like,like,like)):
             item = W.QListWidgetItem(title.replace('\n',' ')[:15],self.list)
+            item.setIcon(icon('star',MUTED))
             item.setData(Qt.UserRole,k)
             item.setToolTip(stamp+'\n'+title+'\n'+path)
             if k==self.chat_id:
@@ -247,6 +402,7 @@ class Assistant(W.QWidget,AgentPanel):
 
     def reset_context(self):
         self.linked = None
+        self.sent_proposal = None
         self.steps = {}
         self.version = None
         self.code = ''
@@ -325,15 +481,9 @@ class Assistant(W.QWidget,AgentPanel):
             self.refresh()
 
     def show_chat(self):
-        title = self.linked.title if self.linked is not None and self.link_alive() else os.path.basename(self.path)
-        self.attachment.setVisible(bool(self.path))
-        self.attachment_name.setText(os.path.basename(self.path))
-        self.badge.setText(os.path.splitext(self.path)[1].lstrip('.').upper())
-        self.attachment.setToolTip(self.path)
-        self.file.setText(title or '独立对话 · 全部知识库')
-        self.file.setToolTip(self.path)
-        self.title.setText('AI 助手'+('   /   '+title if title else ''))
-        self.unlink.setVisible(bool(self.path or self.linked is not None))
+        self.update_files()
+        self.delete_button.setEnabled(self.chat_id is not None)
+        self.set_references([])
         if self.linked is not None or self.code:
             self.prompts = [('解释','概括当前 SQL 的业务用途、粒度和关键风险。'),('排查','检查当前 SQL 的过滤条件和关联风险。'),('修复','只修复静态检查发现的问题，保持其他逻辑。')]
         else:
@@ -346,11 +496,60 @@ class Assistant(W.QWidget,AgentPanel):
         self.refs.setPlainText('已关联工作台报告，发送后重新读取 FS。' if self.extra else '发送后检索知识库。对话保存在本机，代码块不会写入历史。')
 
     def show_draft(self):
-        self.draft.setVisible(bool(self.code))
-        self.draft.setText('查看变更对比  →' if self.linked is not None else '在 SQL 工作区查看草稿  →')
-        self.export.setEnabled(bool(self.code))
-        self.to_studio.setEnabled(bool(self.code))
-        self.to_workbench.setEnabled(bool(self.code and self.path))
+        self.draft.setVisible(bool(self.code and not self.linked))
+        self.export.setVisible(bool(self.code))
+        self.to_workbench.setVisible(bool(self.code and self.path))
+
+    def comparison_card(self):
+        card = W.QFrame()
+        card.setObjectName('compare')
+        theme.style(card, """
+            QFrame#compare {background:#f8fafc;border:1px solid #dfe6ef;border-radius:10px;}
+            QFrame#compare QPushButton#confirm {background:#2563eb;color:white;padding:5px 10px;}
+            QFrame#compare QPushButton#confirm:hover {background:#164dc6;}
+        """)
+        body = box(card,True,(10,8,10,8),5)
+        diff = SqlComparison(self.inputs[0],self.code)
+        diff.setFixedHeight(155)
+        row = box(None,gap=8)
+        body.addLayout(row)
+        name = self.linked.title if self.link_alive() else 'SQL 变更'
+        title = label(name,13,INK,True)
+        title.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+        title.setToolTip(name)
+        row.addWidget(title,1)
+        row.addWidget(label(f'+{diff.added}',13,'#079768',True))
+        row.addWidget(label(f'−{diff.removed}',13,'#d63245',True))
+        row.addWidget(label('待确认',12,'#b96708',True))
+        body.addWidget(diff)
+        if self.review and self.review.notes:
+            note = label(f'静态检查有 {len(self.review.notes)} 项提示，请先核对任务记录。',12,'#b96708')
+            note.setWordWrap(True)
+            body.addWidget(note)
+        actions = box(None,gap=4)
+        body.addLayout(actions)
+        actions.addWidget(button('复制建议',lambda:self.copy_text(self.code)))
+        actions.addStretch()
+        actions.addWidget(button('放弃建议',self.dismiss_draft))
+        actions.addWidget(button('查看完整差异',self.edit_sql))
+        apply = button('应用到编辑器',lambda:self.edit_sql(apply=True))
+        apply.setObjectName('confirm')
+        apply.setToolTip('确认接受建议，替换关联编辑器中的内容，可撤销，不保存文件')
+        actions.addWidget(apply)
+        return card
+
+    def dismiss_draft(self):
+        if self.busy():
+            return
+        if self.sent_proposal and self.link_alive() and self.linked.proposal is self.sent_proposal:
+            studio = self.host.studio
+            studio.tabs.setCurrentWidget(self.linked)
+            studio.reject_edit()
+        self.sent_proposal = None
+        self.code = ''
+        self.show_draft()
+        self.render_history()
+        self.host.feedback('已放弃建议，原稿未改动')
 
     def render_history(self,task=None,error=''):
         messages = [('你' if m['role']=='user' else '开发助手',m['content'],m.get('fold',False)) for m in self.history]
@@ -359,7 +558,14 @@ class Assistant(W.QWidget,AgentPanel):
         if error:
             messages.append(('未完成',error,False))
         hint = '已关联当前脚本，可以追溯字段、排查问题或修改 SQL' if self.linked is not None else '可以查知识库、分析 FS，或关联工作区的 SQL'
+        compare = self.code and self.linked is not None and not task
+        if compare and messages and messages[-1][0]=='开发助手':
+            role,text,fold = messages[-1]
+            messages[-1] = (role,text.removesuffix('\n\n```sql\n'+self.code+'\n```').strip() or '请核对下方的修改建议。',fold)
         self.draw_thread(messages,self.steps,task if not error else None,hint,380,self.fill)
+        if compare:
+            thread = self.chat.widget().layout()
+            thread.insertWidget(thread.count()-1,self.comparison_card())
 
     def fill(self,text):
         if not self.job:
@@ -377,6 +583,8 @@ class Assistant(W.QWidget,AgentPanel):
             task.index = len(self.history)
             task.stage = '正在准备任务'
             self.steps[task.index] = []
+            self.references.clear()
+            self.context_tabs.setCurrentWidget(self.refs)
             self.refs.clear()
             self.render_history(task)
         task.progress.connect(self.progress)
@@ -467,6 +675,7 @@ class Assistant(W.QWidget,AgentPanel):
             self.code = ''
         if code and not blocked:
             self.code = code
+            self.sent_proposal = None
             self.inputs = task.inputs
             self.review = task.review_report
             if self.path:
@@ -492,6 +701,7 @@ class Assistant(W.QWidget,AgentPanel):
         self.input.clear()
         log = self.refs.toPlainText()
         self.show_chat()
+        self.set_references(refs)
         self.refs.setPlainText(log+'\n\n检索依据\n'+'\n'.join(refs))
         saved = [dict(m,content=re.sub(r'```.*?```','[代码块未落盘]',m['content'],flags=re.S)) for m in self.history]
         with self.db:
@@ -507,7 +717,7 @@ class Assistant(W.QWidget,AgentPanel):
             raise ValueError('当前 FS 未通过体检')
         return st
 
-    def edit_sql(self):
+    def edit_sql(self,*,apply=False):
         if not self.code or self.busy():
             return
         try:
@@ -519,16 +729,24 @@ class Assistant(W.QWidget,AgentPanel):
                 if not self.link_alive() or (d.toPlainText(),d.ddl,d.dialect)!=self.inputs:
                     self.host.feedback('原稿已变化或关闭，请重新分析')
                     return
-                if d.job or d.proposal and d.proposal[1]!=self.code:
+                if d.job or d.proposal and d.proposal!=(self.inputs[0],self.code,*self.inputs[1:]):
                     self.host.feedback('请先处理工作区中已有的任务或建议')
                     return
                 studio.tabs.setCurrentWidget(d)
                 if not d.proposal:
                     studio.offer(d,self.inputs,self.code,self.review)
                     studio.show_chat()
-                studio.results.setCurrentIndex(3)
+                self.sent_proposal = d.proposal
+                studio.show_result(3)
+                if apply:
+                    studio.apply()
+                    if d.proposal is None:
+                        self.sent_proposal = None
+                        self.code = ''
+                        self.show_draft()
+                        self.render_history()
             else:
-                studio.add(self.code,'AI 草稿.sql',dialect=self.inputs[2],context=(self.path,self.version) if self.path else None)
+                studio.add(self.code,'AI 草稿.draft.sql',dialect=self.inputs[2],context=(self.path,self.version) if self.path else None)
             self.host.pages.setCurrentWidget(self.host.studio)
         except Exception as exc:
             self.failed(str(exc))
@@ -543,7 +761,7 @@ class Assistant(W.QWidget,AgentPanel):
             self.host.list.clearSelection()
             self.host.list.setCurrentItem(self.host.files[self.path]['item'])
             self.host.files[self.path]['item'].setSelected(True)
-            self.host.change(self.path,dict(structure=st,hive=dict(status='draft',sql=self.code),
+            self.host.change(self.path,dict(structure=st,version=self.version,hive=dict(status='draft',sql=self.code),
                 status='warn',error='',step=4,ai_note='AI 草稿，需人工复核',expansion=False))
             self.host.pages.setCurrentIndex(0)
             self.host.tabs.setCurrentIndex(3)
@@ -556,18 +774,43 @@ class Assistant(W.QWidget,AgentPanel):
         try:
             if self.path:
                 self.recheck()
-            p,_ = W.QFileDialog.getSaveFileName(self,'导出 AI 草稿（需人工核对）','AI-Hive.sql','SQL (*.sql)')
+            p,_ = W.QFileDialog.getSaveFileName(self,'导出 AI 草稿（需人工核对）','AI-Hive.draft.sql','SQL (*.sql)')
             if p and p.lower().endswith('.sql'):
-                WB.save_text(p,self.code)
+                WB.save_text(p,'-- AI 草稿，未经复核\n'+self.code)
         except Exception as exc:
             self.failed(str(exc))
 
     def search(self):
         q = self.query.text().strip()
         if q:
-            self.start(lambda t:agent.search(q,include_scoped=True),self.found)
+            history = self.history_search.isChecked()
+            self.start(lambda t:agent.search(q,include_scoped=history,history=history),self.found)
+
+    def open_source(self):
+        p = self.sources.currentData()
+        if p and p.is_file():
+            os.startfile(p)
+
+    def show_rules(self):
+        from csv_utils import read_dict_rows
+        p = agent.Path(self.host.home)/fs_ai.DEV_RULE_FILE
+        self.sources.clear()
+        self.sources.addItem(p.name,p)
+        try:
+            parts = ['开发规则供 AI 参考。登记规则不会自动修改本地生成器。']
+            for r in read_dict_rows(p):
+                state = '暂不加载' if r['范围']=='待裁决' else '按范围加载'
+                parts.append(f"【{r['范围']} · {state}】 {r['主题']}\n{r['内容']}")
+            self.hits.setPlainText('\n\n'.join(parts))
+        except (OSError,KeyError) as exc:
+            self.hits.setPlainText(str(exc))
 
     def found(self,result):
+        self.sources.clear()
+        for name in result[1]:
+            p = (agent.ROOT/name).resolve()
+            if p.is_relative_to(agent.ROOT.resolve()) and p.is_file() and p.suffix.lower() in {'.md','.csv','.xlsx','.docx','.sql','.txt'}:
+                self.sources.addItem(name,p)
         self.hits.setPlainText(result[0] or '无匹配记录')
 
     def propose(self):
@@ -591,9 +834,16 @@ class Assistant(W.QWidget,AgentPanel):
         row.addWidget(label('开发规则范围'))
         scope = W.QComboBox()
         if self.path:
-            scope.addItem('仅当前 FS · '+os.path.basename(self.path),os.path.basename(self.path))
+            scope.addItem('仅当前 FS · '+os.path.basename(self.path),str(agent.Path(self.path).resolve()))
+        scope.addItem('待裁决 · 暂不加载','待裁决')
+        scope.addItem('指定表','表:')
         scope.addItem('通用','通用')
+        table = W.QLineEdit()
+        table.setPlaceholderText('库名.表名')
+        table.hide()
+        scope.currentIndexChanged.connect(lambda *_:table.setVisible(scope.currentData()=='表:'))
         row.addWidget(scope,1)
+        row.addWidget(table,1)
         layout.addWidget(label('命名类规则仍写入共享命名表。开发规则供 AI 参考，不改变 Python 体检。',12,MUTED))
         buttons = box(None)
         layout.addLayout(buttons)
@@ -604,10 +854,17 @@ class Assistant(W.QWidget,AgentPanel):
             return
         request = editor.toPlainText().strip()
         target = scope.currentData()
+        if target=='表:':
+            name = table.text().strip().lower()
+            if not re.fullmatch(r'[a-z_]\w*\.[a-z_]\w*',name,re.ASCII):
+                W.QMessageBox.warning(self,'请核对规则范围','指定表必须填写库名.表名。')
+                return
+            target += name
         history = [dict(role=m['role'],content=re.sub(r'```.*?```','',m['content'],flags=re.S)[:2000])
                    for m in self.history[-6:]]
-        context = dict(最近对话=history,已有开发规则=agent.development_rules(target)[:80])
+        context = dict(最近对话=history,已有开发规则=agent.development_rules(self.path if target==self.path else '',target.removeprefix('表:'))[:80])
         self.toggle.setChecked(True)
+        self.context_tabs.setCurrentWidget(self.refs)
         self.refs.setPlainText('正在整理规则，尚未写入…')
         self.start(lambda t:fs_ai.parse_rule(request,scope=target,context=context),self.confirm)
 

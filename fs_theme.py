@@ -5,6 +5,10 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 # 同一语义的浅色值在深色下共用一个色阶。SQL 编辑器本身已有独立深色配色。
 _GROUPS = {
+    '151c29': 'fcfdff',
+    '859ab7': '76869c',
+    'c7a5ff': '753ba6',
+    '99d5a4': '11734b',
     '10151e': 'f2f6fc f7f8fa f6f9fe fbfcff f8fafc f5f8fc',
     '191f2b': 'white f7faff',
     '232d3c': 'f4f5f7 f5f6f8 f2f6fb edf1f7 e8eef6 edf1f6',
@@ -26,6 +30,10 @@ _GROUPS = {
 }
 _COLORS = {('#'+v if v!='white' else v): '#'+dark for dark,values in _GROUPS.items() for v in values.split()}
 _dark = False
+
+
+def is_dark():
+    return _dark
 
 
 def color(value):

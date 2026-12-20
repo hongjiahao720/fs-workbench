@@ -104,6 +104,8 @@ def run_model_name(path, domain, suffix="_df", log=None, cn_override=None):
         return dict(status="blocked", table="", cn=r.get("cn", ""), error=r.get("error", ""),
                     old=r.get("table", ""), cleared=0)
     res = FMN.apply_table(path, r["table"], r["cn"])
+    if not res["ok"]:
+        return dict(status="blocked", error=res["error"])
     if log:
         log("模型英文命名：%s → %s%s" % (r["table"], r["cn"],
                                          "；清掉中台表名里误填的 %s" % res["old"] if res.get("cleared") else ""))
@@ -112,10 +114,10 @@ def run_model_name(path, domain, suffix="_df", log=None, cn_override=None):
                 source=r.get("source", ""))
 
 
-def run_naming(path, log=None, ai=False):
+def run_naming(path, log=None, ai=False, *, preview=False):
     writer = _LineWriter(log)
     with contextlib.redirect_stdout(writer):
-        result = fs_namer.run(path, "new", ai_flag=bool(ai))
+        result = fs_namer.run(path, "new", ai_flag=bool(ai), preview=preview)
     writer.flush()
     result["status"] = "ok"
     return result

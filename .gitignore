@@ -17,3 +17,9 @@ data/
 !demo/24-实体表.xlsx
 !demo/25-主题域.csv
 !demo/26-模型表名例外.csv
+
+# Local workspace and personal settings
+sql-workspace.json
+appearance.ini
+assistant.sqlite*
+ai_config.json

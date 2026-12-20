@@ -9,7 +9,7 @@
   2. 每个字段判一次：能定 → 生成并写进「英文名称」列；判不准 → 这格留空，问题写进「字段标准」
   3. 在 FS 原文件里只新建 2 个 sheet：★待确认 / 缺词根
   5. 下次再跑：先读回你在「★待确认」填的裁决、「缺词根」填的建议英文，
-     再重新生成、重新覆盖「英文名称」列 —— 同一个文件反复迭代到全对
+     只补空白英文名，已有英文名与建议不符时单列冲突。
 
 设计原则（见 E:\\知识库\\20-命名\\02-命名规则.md）：
   - 不猜。词根库没有的片段一律进「缺词根」让人定。
@@ -33,6 +33,7 @@ from csv_utils import read_dict_rows
 import naming_v5 as N
 import fs_norm as FZ
 import fs_ai
+import fs_check
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -61,10 +62,10 @@ def s(v):
 def find_header(rows):
     """找字段区表头行。返回 (行号, {列名: 列索引})。"""
     for i, r in enumerate(rows):
-        vals = [s(x) for x in r]
-        if "字段名称" not in vals:
+        vals = [fs_check.norm(x) for x in r]
+        if not any(h in vals for h in fs_check.FIELD_NAMES):
             continue
-        if "英文名称" in vals or "字段标准" in vals:
+        if any(h in vals for h in ("英文名称", "标准英文字段名称", "字段标准", "标准字段名称")):
             head = {}
             for j, v in enumerate(vals):
                 if v and v not in head:
@@ -74,17 +75,20 @@ def find_header(rows):
 
 
 def parse_fs(path):
-    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
-    ws = wb.worksheets[0]
-    rows = [list(r) for r in ws.iter_rows(min_row=1, max_row=3000, max_col=40, values_only=True)]
-    wb.close()
+    # 读取公式原值。未缓存计算结果的公式不能当作空白英文名单元格。
+    wb = openpyxl.load_workbook(path, read_only=True)
+    try:
+        ws = fs_check.find_sheet(wb)
+        rows = [list(r) for r in ws.iter_rows(min_row=1, max_row=3000, max_col=40, values_only=True)]
+    finally:
+        wb.close()
 
     hdr, head = find_header(rows)
     if hdr is None:
-        raise SystemExit("没找到字段区表头（需要含「字段名称」+「英文名称」或「字段标准」的行）：%s" % path)
+        raise SystemExit("没找到字段区表头，请核对字段中文名和英文名称列：%s" % path)
 
-    i_cn = head["字段名称"]
-    i_en = head.get("英文名称", head.get("字段标准"))
+    i_cn = next(head[h] for h in fs_check.FIELD_NAMES if h in head)
+    i_en = next(head[h] for h in ("英文名称", "标准英文字段名称", "字段标准", "标准字段名称") if h in head)
     i_no = head.get("序号")
 
     # 列的角色不能靠列名猜：EWM 系列 FS（2026-12）把「字段名称」列填成了英文
@@ -147,7 +151,7 @@ def parse_fs(path):
     for k, r in enumerate(rows[hdr + 1:]):
         r = list(r) + [None] * 40
         cn = s(r[i_cn])
-        if not cn or cn in ("字段名称",):
+        if not cn or cn in fs_check.FIELD_NAMES:
             continue
         out.append(dict(
             no=s(r[i_no]) if i_no is not None else "",
@@ -184,8 +188,9 @@ def parse_fs(path):
         for k, r in enumerate(out_rows):
             out[k]["ref_cn"] = s(r[j]) if j < len(r) else ""
 
-    return dict(tbl_en=tbl_en, tbl_cn=tbl_cn, fields=out,
-                hdr=hdr, i_cn=i_cn, i_en=i_en, i_std=head.get("字段标准"))
+    i_std = head.get("字段标准")
+    return dict(tbl_en=tbl_en, tbl_cn=tbl_cn, fields=out, sheet=ws.title,
+                hdr=hdr, i_cn=i_cn, i_en=i_en, i_std=None if i_std in (i_cn, i_en) else i_std)
 
 
 CONF = {
@@ -236,8 +241,6 @@ def read_loop(path):
                     if not cn and jac is not None and jcn is not None and s(r[jac]).upper()=="Y":
                         cn = s(r[jcn])
                     en = s(r[je]).lower() if je is not None else ""
-                    if en and not re.fullmatch(r"[a-z][a-z0-9_]*", en):
-                        en = ""
                     if (not en and ja is not None and jai is not None
                             and s(r[ja]).upper() in ("Y", "是", "YES", "1")):
                         en = s(r[jai]).lower()
@@ -458,7 +461,9 @@ def _fix_sem(name, sem):
     return "_".join(parts)
 
 
-def run(path, mode="new", ai_flag=False):
+def run(path, mode="new", ai_flag=False, *, preview=False):
+    if preview:
+        ai_flag = False
     info = parse_fs(path)
     fields = info["fields"]
 
@@ -468,7 +473,7 @@ def run(path, mode="new", ai_flag=False):
     FZ.reload()
 
     decisions, roots = read_loop(path)
-    if roots:
+    if roots and not preview:
         n2 = save_roots(path, roots)
         if n2:
             print("补的词根已存进 23-补充词根.csv（%d 条）——以后所有 FS 都认" % n2)
@@ -507,9 +512,8 @@ def run(path, mode="new", ai_flag=False):
         if dk and dk.get("en"):
             # 你直接给了英文名：照抄，不再拿规则重算（Q4）
             name, source = dk["en"].lower(), "人工裁决"
-            if decision_key and decisions[decision_key].get("en") and len(name) > 40:
-                blk.append(("H列英文名 %s 共%d字符，请再缩短%d个字符" % (name, len(name), len(name)-40),
-                            "长度超限", "LEN:" + std_cn))
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
+                blk.append(("英文名应以字母开头，只能含小写字母、数字和下划线", "格式错误", "EN:" + std_cn))
                 name, source = "", "★待确认"
         else:
             blk = list(FZ.blockers(std_cn, dtype, length))
@@ -537,17 +541,31 @@ def run(path, mode="new", ai_flag=False):
             blk = FZ._dedupe(blk)
             # 只有「引擎提示」以外的都不要卡命名：体检类提示不影响英文名本身
             hard = [b for b in blk if b[1] != "体检"]
-            if not hard and len(cand) > 40:
-                long_name = cand
-                segments = " / ".join("%s→%s" % (cn, en) for cn, en, _ in r.get("trace", []) if en)
-                blk.append(("规则候选 %s（%d字符，超出%d个）请复制M列到H列，缩短至40字符以内，词根见N列"
-                            % (cand, len(cand), len(cand) - 40), "长度超限", "LEN:" + std_cn))
-            elif not hard and cand:
+            if not hard and cand:
                 name, source = cand, r["source"]
+                if len(name) > 40:
+                    segments = " / ".join("%s→%s" % (cn, en) for cn, en, _ in r.get("trace", []) if en)
+
+        existing = f["fs_en"]
+        conflict = []
+        if existing:
+            if name and existing != name:
+                conflict.append("%s建议 %s" % (source, name))
+            if len(existing) > 40:
+                conflict.append("原名 %d 字符，超过 40 字符" % len(existing))
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", existing):
+                conflict.append("原名格式需核对")
+            source = "；".join(["保留原英文名"] + conflict)
+            name, blk = existing, []
+        elif len(name) > 40:
+            long_name = name
+            blk.append(("候选 %s 共 %d 字符，请缩短至 40 字符以内，填入裁决英文名"
+                        % (name, len(name)), "长度超限", "LEN:" + std_cn))
+            name, source = "", "★待确认"
 
         # ★待确认只改中文名也要能永久生效。必须等规则重算完成、
         # 确认已经得到英文名后，再把原中文名和新中文名一起写进人工裁决。
-        if decision_key and dk and name:
+        if decision_key and dk and name and not existing:
             manual_cn = N.norm_cn(dk.get("cn") or std_cn)
             resolved_decisions[decision_key] = {"cn": manual_cn, "en": name}
 
@@ -582,7 +600,7 @@ def run(path, mode="new", ai_flag=False):
 
         rows.append(dict(
             no=f["no"], cn=f["cn"], std_cn=std_cn, std_cell=std_cell,
-            name=name, source=source, conf=conf,
+            name=name, source=source, conf=conf, existing=existing, conflict=bool(conflict),
             qtext="；".join(qs), blk=blk, cn_issues=cn_issues,
             long_name=long_name, segments=segments,
             src=f["src"], srcf=f["srcf"], type=f["type"],
@@ -590,7 +608,7 @@ def run(path, mode="new", ai_flag=False):
             answered=bool(dk and (dk.get("cn") or dk.get("en"))),
         ))
 
-    a, u = save_manual(path, resolved_decisions)
+    a, u = (0, 0) if preview else save_manual(path, resolved_decisions)
     if a or u:
         print("裁决已存进 22-人工裁决.csv（新增 %d 条，更新 %d 条）——以后所有 FS 都认" % (a, u))
 
@@ -598,6 +616,9 @@ def run(path, mode="new", ai_flag=False):
     # （E2 缺名称、强金额词后缀不对）不卡命名，英文名已经写进 Sheet1 了，
     # 再列进来会变成「有英文名、问题却是空」的行，让人不知道该填什么。
     todo = [r for r in rows if [b for b in r["blk"] if b[1] != "体检"]]
+
+    if preview:
+        return _report(path, rows, todo, missing_roots)
 
     # AI 只给「★待确认」里的字段出候选，写进单独两列，不自动采用。
     # 用户在「采用AI候选」列填 Y，才会在下一轮当成裁决英文名用（并写进 22-人工裁决）。
@@ -641,24 +662,23 @@ def run(path, mode="new", ai_flag=False):
     # 生成结果全部写在这一个文件里，回滚靠云盘的历史版本。
     wb = openpyxl.load_workbook(path)
     for t in LEGACY:
-        if t in wb.sheetnames:
+        if t in wb.sheetnames and t != info["sheet"]:
             del wb[t]
-    ws = wb.worksheets[0]
-    filled = cleared = std_filled = 0
+    ws = wb[info["sheet"]]
+    filled = std_filled = 0
     for r in rows:
+        if r["existing"]:
+            continue
         row = r["xl_row"]
         # 行错位保护：中文对不上就不写（FS 结构被人动过）
         if s(ws.cell(row=row, column=info["i_cn"] + 1).value) != r["cn"]:
             continue
         cell = ws.cell(row=row, column=info["i_en"] + 1)
+        if s(cell.value):
+            continue
         if r["name"]:
             cell.value = r["name"]
             filled += 1
-        else:
-            # 有问题就必须清空：上一轮我们可能写过名字，留着就等于蒙一个
-            if cell.value:
-                cleared += 1
-            cell.value = None
         if info.get("i_std") is not None and r["std_cell"]:
             ws.cell(row=row, column=info["i_std"] + 1).value = r["std_cell"]
             std_filled += 1
@@ -710,8 +730,9 @@ def run(path, mode="new", ai_flag=False):
     print("模型：%s（%s）  字段 %d 个  模式=%s"
           % (info["tbl_en"] or "-", info["tbl_cn"] or "-", len(rows), mode))
     print("-" * 78)
-    print("写入「英文名称」：%d 个；留空待确认：%d 个%s"
-          % (filled, len(todo), ("（清掉了上一轮写的 %d 个）" % cleared) if cleared else ""))
+    conflicts = sum(r["conflict"] for r in rows)
+    print("新增英文名 %d 个；留空待确认 %d 个；冲突 %d 个（保留原名）"
+          % (filled, len(todo), conflicts))
     print("写入「字段标准」：%d 个" % std_filled)
     print("缺词根 %d 个" % len(missing_roots))
     if decisions:
@@ -719,6 +740,11 @@ def run(path, mode="new", ai_flag=False):
     if roots:
         print("读回你补的词根：%d 条" % len(roots))
     print("备份：已关闭（直接改原文件，不留副本）")
+    return _report(path, rows, todo, missing_roots, filled, out_path)
+
+
+def _report(path, rows, todo, missing_roots, filled=0, out_path=None):
+    conflicts = sum(r["conflict"] for r in rows)
     def _ai_text(r):
         ai = r.get("ai") or {}
         if ai.get("en"):
@@ -726,9 +752,11 @@ def run(path, mode="new", ai_flag=False):
         if ai.get("still_ask"):
             return "AI 仍不确定：%s" % ai["still_ask"]
         return ""
-    return dict(path=path, n=len(rows), todo=len(todo),
+    return dict(path=path, n=len(rows), todo=len(todo), conflicts=conflicts,
                 filled=filled, roots=len(missing_roots), out_path=out_path,
-                details=[("已生成" if r["name"] else
+                field_info=[{k: r[k] for k in ("xl_row", "src", "srcf", "type", "dtype")} for r in rows],
+                details=[("冲突" if r["conflict"] else "已保留" if r["existing"] else
+                          ("已生成" if out_path else "建议") if r["name"] else
                           "缺词根" if any(k.startswith("ROOT:") for _, _, k in r["blk"])
                           else "待确认", r["no"], r["cn"], r["name"],
                           r["source"] if r["name"] else r["qtext"],

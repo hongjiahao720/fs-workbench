@@ -43,6 +43,90 @@ def parse(text, dialect):
     return [q for q in sqlglot.parse(text, read=dialect) if q and not isinstance(q, exp.Semicolon)]
 
 
+def format_sql(text,dialect):
+    """保留词元原文，仅在查询子句和投影项之间调整空白。"""
+    statements = parse(text,dialect)
+    if not statements or any(q.find(exp.Command) for q in statements):
+        raise ValueError('请选择能完整解析的 SQL 语句。')
+    tokens = sqlglot.tokenize(text,read=dialect)
+    pieces = []
+    offset = depth = 0
+    projections = set()
+    clauses = {'SELECT','FROM','WHERE','GROUP_BY','HAVING','ORDER_BY','LIMIT','UNION','QUALIFY'}
+    join_kinds = {'LEFT','RIGHT','INNER','FULL','CROSS','OUTER','SEMI','ANTI'}
+    previous = ''
+    for i,t in enumerate(tokens):
+        token = t.token_type.name
+        gap = text[offset:t.start]
+        if token=='R_PAREN':
+            projections.discard(depth)
+            depth -= 1
+        start_join = token in join_kinds and previous not in join_kinds and any(
+            n.token_type.name=='JOIN' for n in tokens[i+1:i+4])
+        if not gap.strip() and '\n' not in gap and i:
+            if token in clauses or start_join or (token=='JOIN' and previous not in join_kinds):
+                gap = '\n'+'    '*depth
+            elif token=='COMMA' and depth in projections:
+                gap = '\n'+'    '*(depth+1)
+            elif previous in ('SELECT','DISTINCT') and token!='DISTINCT' and depth in projections:
+                gap = '\n'+'    '*(depth+1)
+            elif previous=='COMMA':
+                gap = ' '
+        if token=='SELECT':
+            projections.add(depth)
+        elif token in clauses or token=='SEMICOLON':
+            projections.discard(depth)
+        elif token=='L_PAREN':
+            depth += 1
+        pieces.extend((gap,text[t.start:t.end+1]))
+        offset = t.end+1
+        previous = token
+    result = ''.join(pieces)+text[offset:]
+    if parse(result,dialect)!=statements:
+        raise ValueError('格式化后语义校验不一致，已保留原文。')
+    return result
+
+
+def complete_columns(text,position,ddl,dialect):
+    """用临时列定位光标所在查询，避免不同子查询的同名别名串用。"""
+    marker = '__fs_cursor_column__'
+    if marker in text.lower():
+        return []
+    source = text[:position]+marker+re.sub(r'^\w*','',text[position:])
+    statements = parse(source,dialect)
+    for stmt in statements:
+        for scope in traverse_scope(stmt):
+            col = next((c for c in scope.columns if c.name.lower()==marker),None)
+            if not col:
+                continue
+            sources = [s for alias,s in scope.sources.items() if alias.lower()==col.table.lower()]
+            if len(sources)!=1:
+                return []
+            src = sources[0]
+            if not isinstance(src,exp.Table):
+                return [n for n in (src.outer_columns or src.expression.named_selects) if n!='*']
+            name = table_name(src)
+            full = name.removeprefix('hive_catalog_hms.')
+            definitions = [item for x in parse(ddl,dialect)+statements if (item:=fs_catalog.schema(x))]
+            exact = [cols for n,cols in definitions if n.removeprefix('hive_catalog_hms.')==full]
+            qualified = {table_name(t) for t in stmt.find_all(exp.Table) if t.name.lower()==src.name.lower()}
+            if not exact and len(qualified)==1:
+                exact = [cols for n,cols in definitions if n==src.name.lower()]
+            if exact:
+                if any(x[:2]!=exact[0][:2] for x in exact):
+                    return []
+                columns,parts,detail = exact[0]
+            else:
+                matched,_ = fs_catalog.lookup(fs_agent.ROOT,qualified)
+                if name not in matched:
+                    return []
+                meta = matched[name]
+                columns,parts,detail = meta['列'],meta['分区'],meta['字段详情']
+            info = {s.split()[0].strip('\x60').lower():' '.join(s.split()[1:]) for s in detail if s.strip()}
+            return [c+('    '+info[c] if info.get(c) else '') for c in columns+parts]
+    return []
+
+
 def branches(query):
     if isinstance(query, exp.SetOperation):
         yield from branches(query.left)
@@ -313,7 +397,7 @@ def run(task, source, ddl, dialect, question, thinking, history, fs_text='', rep
     kb,refs = fs_agent.search(terms,16000 if assistant else 9000)
     if assistant:
         refs.extend(name+' · '+meta['来源'] for name,meta in before.structures.items())
-    rules = fs_agent.development_rules(fs_name)
+    rules = fs_agent.development_rules(fs_name, source+'\n'+fs_text)
     if rules:
         task.progress.emit(f'已加载 {len(rules)} 条开发规则')
         refs.append(fs_agent.fs_ai.DEV_RULE_FILE)

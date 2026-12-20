@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import openpyxl
 
 import fspaths
+from fs_check import find_sheet, norm, overview_header
 from csv_utils import read_dict_rows
 
 DOMAIN_CSV = "25-主题域.csv"
@@ -140,20 +141,24 @@ def _top_rows(ws, n=80):
 def scan_rows(rows):
     """定位「模型逻辑概述」「数据来源表」两个区块的表头行与数据行。"""
     info = dict(ov=None, src=None)
-    for i, r in enumerate(rows):
-        first = _s(r[0]) if r else ""
-        if not first.startswith("模型逻辑概述"):
+    start = None
+    for j, row in enumerate(rows):
+        head = {norm(v): k for k, v in enumerate(row) if _s(v)}
+        if any(v.startswith("模型逻辑概述") for v in head):
+            start = j
             continue
-        for j in range(i + 1, min(i + 5, len(rows))):
-            head = {_s(v): k for k, v in enumerate(rows[j]) if _s(v)}
-            if "英文表名" in head and ("序号" in head or "中文表名" in head or "中文含义" in head):
-                ov = dict(hdr=j, head=head, data=None)
-                for k in range(j + 1, min(j + 5, len(rows))):
-                    if any(_s(v) for v in rows[k]):
-                        ov["data"] = k
-                        break
-                info["ov"] = ov
+        titled = (start is not None and j <= start + 4 and "英文表名" in head
+                  and any(v in head for v in ("序号", "中文表名", "中文含义")))
+        if not titled and not overview_header(head):
+            continue
+        ov = dict(hdr=j, head=head, data=None)
+        for k in range(j + 1, min(j + 5, len(rows))):
+            if any(_s(v).startswith("模型逻辑详情") for v in rows[k]):
                 break
+            if any(_s(v) for v in rows[k]):
+                ov["data"] = k
+                break
+        info["ov"] = ov
         break
     for i, r in enumerate(rows):
         first = _s(r[0]) if r else ""
@@ -177,9 +182,10 @@ def scan_rows(rows):
 
 def read_info(path):
     wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
-    ws = wb.worksheets[0]
-    rows = _top_rows(ws)
-    wb.close()
+    try:
+        rows = _top_rows(find_sheet(wb))
+    finally:
+        wb.close()
     sc = scan_rows(rows)
     ov = sc.get("ov")
     out = dict(tbl_en="", cn_raw="", cn="", has_cn_col=False, has_row=False, has_src_phys=False)
@@ -204,7 +210,7 @@ def read_info(path):
 def apply_table(path, table_name, cn=""):
     """写回：英文表名（模型逻辑概述）+ 中文表名（有该列才写）+ 清掉中台表名里误填的旧表名。"""
     wb = openpyxl.load_workbook(path)
-    ws = wb.worksheets[0]
+    ws = find_sheet(wb)
     rows = _top_rows(ws)
     sc = scan_rows(rows)
     ov = sc.get("ov")
