@@ -102,8 +102,8 @@ def edit_pending(parent, path):
                 if value == s(cell.value):
                     continue
                 if value and key in ("裁决英文名", "建议英文"):
-                    if not re.fullmatch(r"[a-z][a-z0-9_]{0,39}", value):
-                        error = "请输入字母开头的英文名，仅限小写字母、数字和下划线，最多 40 字符。"
+                    if not re.fullmatch(r"[a-z][a-z0-9_]{0,29}", value):
+                        error = "请输入字母开头的英文名，仅限小写字母、数字和下划线，最多 30 字符。"
                         break
                 elif value and key.startswith("采用") and value.upper() != "Y":
                     error = "采用候选请填 Y，其他情况留空。"

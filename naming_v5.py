@@ -3,9 +3,9 @@
 
 两种模式解决两个不同问题，绝不能混：
   MODE=old（老表/回归）  目标：复现生产已用的名字，衡量「读不读得懂现状」
-    例外(全部) → 历史索引 → 字段标准 → 词根生成 → ★
+    老表沿用原字段写法
   MODE=new（新表/新FS）  目标：产出规范化名字，衡量「能不能干活」
-    例外(全部) → 字段标准 → 词根生成 → ★      （历史索引只做一致性提示）
+    人工裁决 → 适用例外 → 字段标准 → 有条件的历史复用 → 词根生成 → ★
 
 依据：Q2「A 只管新增，老表一个不动」+ Q9「老表不动、新表严格」
 """
@@ -22,8 +22,13 @@ D20 = fspaths.ensure()
 
 NOISE = set("的含（）、及与和等中上下内共—–/／:：-　 ")
 LATIN = re.compile(r"[a-z0-9+]+")
-LEV_IN_CN = re.compile(r"(一级|二级|三级|四级|五级|1级|2级|3级|4级|5级)")
+LEV_IN_CN = re.compile(r"(?<![十零一二三四五六七八九0-9])([一二三四五1-5])级")
 LEV_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5}
+INSERT_TIMES = ("插入时间", "插入日期时间", "数据插入时间")
+POLICY_ROOTS = {word: val for word, pos, neighbors, val in CTX.CTX_RULES
+                if pos == "任意" and not neighbors}
+POLICY_ROOTS.update({k + "级": "lev%d" % n for k, n in LEV_NUM.items()})
+POLICY_MX = max(map(len, POLICY_ROOTS))
 
 SUFFIX_CLASSES = {
     "amt": ("金额", "税额", "款", "成本", "费用", "损失", "收益", "利润", "毛利",
@@ -166,17 +171,25 @@ def segment(cn, short, mx):
         if len(ws) > 1:
             return [(w, w, "字面") for w in ws]
     cn = norm_cn(cn)
+    if cn in INSERT_TIMES:
+        return [(cn, "ins_dt", "词根")]
     out, i, buf = [], 0, ""
     while i < len(cn):
         hit = None
-        for k in range(min(len(cn), i + mx), i, -1):
-            if cn[i:k] in short:
+        for k in range(min(len(cn), i + max(mx, POLICY_MX)), i, -1):
+            word = cn[i:k]
+            if word in POLICY_ROOTS and (not word.endswith("级") or LEV_IN_CN.match(cn, i)):
+                hit = (word, POLICY_ROOTS[word], k)
+                break
+            if word in short:
                 # 单字词根不能把上一个未知词切开：「托盘盖子」不能拆成 托盘盖+子，
                 # 否则「子→sub」会冒充「盖子」的翻译。数字/字母不受限（识别2 → 识别+two）。
                 if len(cn[i:k]) == 1 and buf and re.match(r"[\u4e00-\u9fa5]", cn[i]):
                     continue
                 hit = (cn[i:k], short[cn[i:k]], k)
                 break
+        if not hit and not buf and cn[i:] == "数":
+            hit = ("数", "qty", i + 1)
         if hit:
             if buf:
                 out.append((buf, "", "未知"))
@@ -237,26 +250,6 @@ def apply_flag_rule(cn, toks):
     if toks[-1] != "flag":
         toks.append("flag")
     return toks, "是否/标识 → X_flag（E1）"
-
-
-def fix_lev(toks, cn):
-    """级别归一。已含 one/two/three+level 或 _lN/_levN 的，视为已表达级别，不再追加。"""
-    lv, rest = None, []
-    has_level_word = any(t in ("one", "two", "three", "four", "five") for t in toks)
-    for t in toks:
-        if re.fullmatch(r"(lev|l)\d", t):
-            lv = "lev" + t[-1]
-        else:
-            rest.append(t)
-    m = LEV_IN_CN.search(cn)
-    if m:
-        n = LEV_NUM[m.group(1)[0]]
-        # 已写成 prod_spec_one_level / prod_spec_l1 的不再追加
-        if lv is None and not has_level_word and not any(re.fullmatch(r"l\d", t) for t in toks):
-            lv = "lev%d" % n
-    if lv:
-        return rest + [lv], "级别归一 %s 置尾" % lv
-    return toks, ""
 
 
 def dedup_adjacent(toks):
@@ -324,7 +317,7 @@ def unknown_frags(cn):
 
 # 金额词序：企业标准 Q/FVF 3051—2025 §4
 #   「业务场景 + [含税/未税] + [集团货币/业务货币] + 金额」
-# 中文写反（开票业务货币含税金额）时，把含税/未税提到币种前；含税在币种前实测用 tax。
+# 中文写反时，把含税/未税提到币种前。
 AMOUNT_TAX_FRAGS = ("含税", "未税", "不含税")
 AMOUNT_CURR_FRAGS = ("集团货币", "业务货币", "本位币", "本币", "人民币", "外币", "原币", "货币", "币种")
 
@@ -340,26 +333,52 @@ def _curr_start(frags):
 
 
 def reorder_amount(frags, toks, notes):
-    """把含税/未税片段提到币种片段之前；含税移到币种前时取值 tax。"""
+    """把税别移到币种之前，保留已裁定的词根。"""
     ti = [i for i, (p, t, k) in enumerate(frags) if p in AMOUNT_TAX_FRAGS]
     cs = _curr_start(frags)
     if not ti or cs < 0:
         return frags, toks
     for i in sorted(ti, reverse=True):
-        p, t, k = frags[i]
-        if p == "不含税":
-            t = "untaxed"
         if i > cs:
-            frags.pop(i)
-            toks.pop(i)
+            frag = frags.pop(i)
+            token = toks.pop(i)
             c = _curr_start(frags)
-            frags.insert(c, (p, t, k))
-            toks.insert(c, "tax" if p == "含税" else t)
-            notes.append("金额词序：%s 提到币种之前（企业标准 Q/FVF 3051—2025）" % p)
-        elif p == "含税" and toks[i] != "tax":
-            toks[i] = "tax"
-            notes.append("含税在币种之前 → tax")
+            frags.insert(c, frag)
+            toks.insert(c, token)
+            notes.append("金额词序：%s 提到币种之前" % frag[0])
     return frags, toks
+
+
+def _new_name(cn, name):
+    """新字段复用标准或历史候选时，同样遵守明确的词根裁决。"""
+    if cn in INSERT_TIMES:
+        return "ins_dt"
+    if not name:
+        return name
+    if cn.endswith("时间") and not cn.endswith("日期时间"):
+        name = re.sub(r"(^|_)(time|dt|date)$", r"\1tm", name)
+    if "含税" in cn and "不含税" not in cn:
+        parts = name.split("_")
+        if "taxed" not in parts:
+            for i in reversed(range(len(parts))):
+                if parts[i] in ("tax", "inctaxed"):
+                    parts[i] = "taxed"
+                    break
+            else:
+                parts.insert(-1, "taxed")
+        pos = parts.index("taxed")
+        for i, word in enumerate(parts[:pos]):
+            if word in ("curr", "locurr", "currency") or (
+                    word in ("group", "buss") and "curr" in parts[i+1:]):
+                parts.insert(i, parts.pop(pos))
+                break
+        name = "_".join(parts)
+    level = LEV_IN_CN.search(cn) or re.search(r"(?:^|_)l(?:ev)?([1-5])(?=_|$)", name)
+    if level:
+        n = LEV_NUM[level[1]]
+        name = re.sub(r"(^|_)(?:(?:one|two|three|tree|four|five)_(?:level|lv)|l(?:ev)?[1-5])(?=_|$)", "", name)
+        name = (name.strip("_") + "_lev%d" % n).lstrip("_")
+    return name
 
 
 def generate(cn, ph=None):
@@ -378,7 +397,6 @@ def generate(cn, ph=None):
         notes.append("占位符见★待确认：" + "、".join(
             "%s=%s" % (ph(p) if ph else "tbd", p) for p in unknown))
     # 上下文规则：同一中文片段在不同位置/不同后继下用不同英文（见 20-命名/17-上下文规则.md）。
-    # 直接来自位置对齐实测：含税+集团货币→tax，含税+金额→taxed，行项目+组件→row_proj。
     toks = []
     frags = [(p, t, k) for p, t, k in trace if k in ("词根", "字面", "未知") and p]
     for i, (p, t, k) in enumerate(frags):
@@ -415,15 +433,12 @@ def generate(cn, ph=None):
     toks, n1 = apply_flag_rule(norm_cn(cn), toks)
     if n1:
         notes.append(n1)
-    toks, n2 = fix_lev(toks, norm_cn(cn))
-    if n2:
-        notes.append(n2)
     d = dedup_adjacent(toks)
     if d != toks:
         notes.append("去相邻重复词")
         toks = d
 
-    name = re.sub(r"_+", "_", "_".join(toks).lower()).strip("_")
+    name = _new_name(norm_cn(cn), re.sub(r"_+", "_", "_".join(toks).lower()).strip("_"))
     if len(name) > 30:
         flags.append("超30字符(%d)" % len(name))
     # E2 只管「实体型字段」：中文以 客户/供应商/物料 这类实体结尾、英文却没落到 name/desc/cd/no。
@@ -514,8 +529,13 @@ def suggest(cn, mode="new"):
         return dict(name=_EX_ALL[key], source="例外照抄", flags=[], notes=["已裁决统一写法"],
                     trace=[], hint="")
     if key in _STD:
-        return dict(name=_STD[key], source="字段标准", flags=[], notes=["整字段命中"],
+        name = _new_name(key, _STD[key]) if mode == "new" else _STD[key]
+        return dict(name=name, source="字段标准", flags=[], notes=["整字段命中"],
                     trace=[], hint="")
+
+    if mode == "new" and re.fullmatch(r"[\u4e00-\u9fff]", key) and not expected_suffix(key)[0]:
+        return dict(name="", source="★待确认", flags=[], notes=[], trace=[],
+                    hint="「%s」单字含义不明确，请补充完整业务含义或指定英文名" % key)
 
     h = _HIST.get(key)
     if h and h["conf"] in ("强(唯一且复现)", "中(唯一)", "强(多数派)"):
@@ -527,7 +547,8 @@ def suggest(cn, mode="new"):
         nfrag = len([1 for p, t, k in seg if k in ("词根", "字面") and t])
         ntok = len(h["name"].split("_"))
         if ntok <= nfrag + 1:
-            return dict(name=h["name"], source="历史索引", flags=[], trace=[],
+            name = _new_name(key, h["name"]) if mode == "new" else h["name"]
+            return dict(name=name, source="历史索引", flags=[], trace=[],
                         notes=["生产已用 %d 次（%s），一致性复用" % (h["n"], h["conf"])], hint="")
         hist_hint = ("生产已用 %s(%d次)，但多出 %d 个 token 疑带业务前缀，不复用" %
                      (h["name"], h["n"], ntok - nfrag))

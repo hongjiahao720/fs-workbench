@@ -41,7 +41,7 @@ from fs_check import (
     s, norm, find_sheet, locate_blocks, read_header, detect_physical_col, get,
     parse_sources, parse_overview, parse_fields,
     issue, audit_fs_structure, audit_fs_semantics, print_fs_audit, fs_gate, gate_message,
-    field_side, on_conditions, normalize_on, plan_joins,
+    on_conditions, normalize_on, plan_joins,
     physical_name, pick_fs, load_fs, FsParseError,
     FS_IN_DIR, SQL_OUT_DIR, fs_stem, list_fs_files, ensure_dir,
 )
@@ -56,7 +56,7 @@ def _concat_part(expr):
     return "COALESCE(CAST(%s AS STRING), '')" % expr
 
 
-def string_expr(rule, source, alias_for):
+def string_expr(rule, source, alias_for, display_name=False):
     """中文拼接按完整参数解析，单引号中的加号和逗号保留。"""
     m = re.fullmatch(r'(分隔)?拼接\s*[:：]\s*(.+)', rule)
     if m:
@@ -74,12 +74,21 @@ def string_expr(rule, source, alias_for):
                 parts.append(arg)
             else:
                 table, _, col = arg.rpartition('.')
-                parts.append(_concat_part(alias_for(table) + '.' + col))
-        return ('CONCAT_WS' if sep else 'CONCAT') + '(' + ', '.join(parts) + ')'
+                part = _concat_part(alias_for(table) + '.' + col)
+                parts.append('TRIM(%s)' % part if display_name else part)
+        expr = ('CONCAT_WS' if sep else 'CONCAT') + '(' + ', '.join(parts) + ')'
+        if display_name:
+            # 所有字段都空时只剩分隔符及固定字面量，显示名仍返回 NULL。
+            separator = args[0][1:-1] if sep else ''
+            values = args[1:] if sep else args
+            empty = separator.join(arg[1:-1] if arg.startswith("'") else '' for arg in values)
+            return "NULLIF(%s, '%s')" % (expr, empty)
+        return expr
+    if re.fullmatch(r'去除?前导[零0]', rule):
+        return "regexp_replace(CAST(%s AS STRING), '^0+(?=.)', '')" % source()
     forms = {'大写': 'upper({})', '转大写': 'upper({})', '小写': 'lower({})', '转小写': 'lower({})',
              '去空格': 'trim({})', '去首尾空格': 'trim({})', '去左空格': 'ltrim({})',
-             '去右空格': 'rtrim({})', '去除所有空格': "replace({}, ' ', '')",
-             '去前导零': "regexp_replace({}, '^0+', '')"}
+             '去右空格': 'rtrim({})', '去除所有空格': "replace({}, ' ', '')"}
     if rule in forms:
         return forms[rule].format(source())
     m = re.fullmatch(r'(?:截取|取)?([前后左右])([1-9]\d*)位', rule)
@@ -101,13 +110,12 @@ def string_expr(rule, source, alias_for):
 def resolve_field(f, ctx, report):
     """返回 (expr, kind, warn_msg or None)"""
     tgt, calc = f['tgt'], f['calc']
-    src_table, src_col, on = f['src_table'], f['src_col'], f['on']
+    src_table, src_col = f['src_table'], f['src_col']
     # FS 里「计算逻辑」和「业务逻辑」两列常混用（前缀/日期格式多写在业务逻辑），合并检索
     rule = (calc + ' ' + f.get('biz', '')).strip()
     main_alias = ctx['main_alias']
     tbl2raw = ctx['tbl2raw']
     inst = ctx['inst']
-    side = field_side(f)
 
     # 1 系统字段
     if norm(tgt) == 'INS_DT':
@@ -135,7 +143,7 @@ def resolve_field(f, ctx, report):
         key = table or src_table
         if not key:
             raise ValueError('缺来源表，请填写来源表或在拼接参数中写明别名')
-        return _pick_alias(key, on, main_alias, tbl2raw, inst, report, tgt, side)
+        return _pick_alias(key, f, main_alias, tbl2raw, inst, report, tgt)
 
     def source():
         if not src_col:
@@ -161,18 +169,18 @@ def resolve_field(f, ctx, report):
                 item = re.fullmatch(r'\s*(\d+)\s*[-=]\s*([^\'\\\r\n]+)', pair)
                 if not item or not item[2].strip():
                     raise ValueError('枚举请完整填写，例如 对应：0-否|1-是')
-                whens.append("WHEN %s = %s THEN '%s'" % (col, item[1], item[2].strip()))
+                whens.append("WHEN %s = '%s' THEN '%s'" % (col, item[1], item[2].strip()))
             return 'CASE\n         %s\n      END' % ('\n         '.join(whens)), 'case', None
         if calc and re.match(r'^(?:SELECT\b|CASE\s+WHEN\b|(?:COALESCE|IFNULL|ROW_NUMBER)\s*\()', calc, re.I):
             report['custom'].append('%s: SQL 片段需人工确认' % tgt)
             return calc, 'custom', None
-        return string_expr(rule, source, alias_for), 'string', None
+        return string_expr(rule, source, alias_for, norm(tgt).endswith('_NAME')), 'string', None
     except ValueError as exc:
         report['unresolved'].append('第%d行 %s: %s' % (f['row'], tgt, exc))
         return '★UNRESOLVED_' + tgt, 'unresolved', str(exc)
 
 
-def _pick_alias(src_table, on, main_alias, tbl2raw, inst, report, tgt, side='main'):
+def _pick_alias(src_table, field, main_alias, tbl2raw, inst, report, tgt):
     """按 来源表 + 关联关系 + side 定位具体别名实例"""
     raw = tbl2raw.get(norm(src_table))
     if raw is None:
@@ -182,14 +190,9 @@ def _pick_alias(src_table, on, main_alias, tbl2raw, inst, report, tgt, side='mai
         return '★NOTABLE_' + norm(src_table)
     if raw == main_alias:
         return main_alias
-    if on and '=' in on:
-        real = inst.get((raw, norm(on), side))
-        if real:
-            return real
-        # side 对不上时，若 ON 文本只对应唯一实例，仍可采用
-        cands = sorted({v for (r, o, s), v in inst.items() if r == raw and o == norm(on)})
-        if len(cands) == 1:
-            return cands[0]
+    real = inst.get(field.get('_join_keys', {}).get(raw))
+    if real:
+        return real
     # ★不猜：非主表且 FS 没给可用的『关联关系』时，不能复用同表的其它实例
     #   （典型：dim_employee_info 既用于"直接上级"又用于"本人性别"，复用会取错人的属性）
     # 但该表在整张图里只有一个实例时不存在歧义，直接用它
@@ -267,7 +270,7 @@ def build_sql(ws_name, ovw, sources, fields, main_alias, joins, exprs, report, a
         cols = COL_SELECT.get(j['alias'])
         if not cols:
             cols = auto_cols(j, fields, sources, main_alias)
-        dt_filter = fs_check.source_where(sc, name, DT_VAR)
+        dt_filter = fs_check.source_where(sc, name, DT_VAR, filters=j['filters'])
         lines.append('LEFT JOIN (SELECT %s FROM %s%s) %s ON %s'
                      % (cols, name, dt_filter, j['alias'], j['on_text']))
 

@@ -48,7 +48,7 @@ class Reply(W.QTextBrowser):
         event.ignore()
 
     def render_text(self,text):
-        if re.fullmatch(r'[a-z][a-z0-9_]{0,39}',text) and '_' in text:
+        if re.fullmatch(r'[a-z][a-z0-9_]{0,29}',text) and '_' in text:
             self.setHtml('<span style="font: bold 18px Consolas">'+text+'</span>')
         else:
             flags = QTextDocument.MarkdownFeature

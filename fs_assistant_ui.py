@@ -77,8 +77,8 @@ def ask(task, messages, path, settings, extra, snapshot=None):
         lines = [line.strip(' #*`\\\t') for line in answer.strip().splitlines() if line.strip()]
         if lines and not re.search(r'不确定|无法|需确认|待确认|如果|若|假设',lines[0]):
             for line in lines[:2]:
-                if re.fullmatch(r'[a-z][a-z0-9_]{0,39}',line) and '_' in line:
-                    answer = line
+                if re.fullmatch(r'[a-z][a-z0-9_]*',line) and '_' in line:
+                    answer = line if len(line) <= 30 else f"候选 {line} 共 {len(line)} 字符，请缩短到 30 字符以内。"
                     break
     return answer,refs,blocked,code
 

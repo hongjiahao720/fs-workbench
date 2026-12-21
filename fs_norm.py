@@ -195,7 +195,7 @@ def hint_from_srcf(srcf, short):
 COMPOUND_Q = {
     # 键 1 是完整中文组合，键 2 是里面那个缩写的术语键：
     # 「托盘HU」问过之后，「HU类型」不该再问一遍 HU 是什么。
-    "托盘HU": ("HU是什么意思？托盘是指搬运单元还是托盘本身？", "HU"),
+    "托盘HU": ("托盘是指搬运单元还是托盘本身？", "HU"),
 }
 
 
@@ -218,7 +218,10 @@ def blockers(cn, dtype="", length=""):
     covered = set()
     for k, (q, term) in COMPOUND_Q.items():
         if k in x:
-            out.append((q, "缩写和中文都有歧义", "TERM:" + term))
+            if TERMS.get(term, {}).get("置信度") == "已确认":
+                out.append((q, "中文指代不明确", "RULE:" + k))
+            else:
+                out.append((term + "是什么意思？" + q, "缩写和中文都有歧义", "TERM:" + term))
             covered.update(a.upper() for a in re.findall(r"[A-Za-z]{2,}", k))
 
     m = re.search(r"\d+", x)

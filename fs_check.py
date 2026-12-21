@@ -290,11 +290,17 @@ _CONDITION = re.compile(
     re.I)
 _SOURCE_EQUALITY = re.compile(
     r"(?:(?:过滤(?:条件)?|筛选(?:条件)?|仅保留|只保留|仅取|只取|WHERE)\s*[:：]?\s*)?"
-    r"(?:([A-Za-z_][A-Za-z_0-9]*)\.)?([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(?:'([\w .:/+-]*)'|([0-9]+))", re.I)
+    r"(?:([A-Za-z_][A-Za-z_0-9]*)\.)?([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(?:'([\w .:/+-]*)'|([+-]?[0-9]+(?:\.[0-9]+)?))", re.I)
 
 
-def audit_filters(sources, ovw, fields, aliases, issues):
-    """只将明确绑定在来源表行上的单列等值下推，其他业务条件禁止静默忽略。"""
+def _string_predicate(match):
+    return "%s = '%s'" % (match[2], match[3] if match[3] is not None else match[4])
+
+
+def audit_filters(sources, ovw, fields, main_alias, joins, issues):
+    """只下推明确绑定在来源表行、主表直连右表上的等值条件。"""
+    aliases = {main_alias, *(j['raw'] for j in joins)}
+    filtered = {j['raw'] for j in joins if j['filters']}
     fix = "在对应「数据来源表」行的备注填写单个等值条件，如 过滤：ACTIVE='1'。复杂条件需人工核实。"
     for source in sources:
         entries = list(source['filters'])
@@ -308,11 +314,15 @@ def audit_filters(sources, ovw, fields, aliases, issues):
                 issue(issues, LEVEL_BLOCK, '第%d行 来源表 %s %s' % (source['row'], alias, label),
                       '无法将该条件安全应用到本行取数和膨胀检查：' + text[:80], fix)
                 continue
-            source['predicate'] = "%s = '%s'" % (m[2], m[3] if m[3] is not None else m[4])
+            source['predicate'] = _string_predicate(m)
 
     for item in [ovw, *fields]:
         if not item:
             continue
+        left = {l.partition('.')[0] for l, _ in on_conditions(item.get('on'))}
+        if left & filtered or (item.get('_right_filters') and (left != {main_alias} or not item.get('_join_keys'))):
+            issue(issues, LEVEL_BLOCK, '第%d行 %s 关联关系' % (item['row'], item['tgt']),
+                  '含右表过滤的关联必须从主表直接连接，无法确定多级关联的取数范围', fix)
         entries = list(item['filters'])
         for key, label in (('note', '备注'), ('scene', '应用场景'), ('freq', '时效性要求'), ('getway', '获取方式')):
             if _CONDITION.search(item.get(key, '')):
@@ -597,9 +607,8 @@ def audit_fs_structure(ws, ws_name, sources, fields, ovw, threshold,
         if not rest:
             continue
         issue(issues, LEVEL_BLOCK, '第%d行 %s 关联关系' % (f['row'], f['tgt']),
-              '「%s」既不是「别名.列」也不是「表名-列」，无法换算成 join 条件，已从该 join 中剔除；'
-              '缺这个条件会关联到错误的行' % re.sub(r'\s*\n\s*', ' / ', ' ; '.join(rest))[:60],
-              "关联键写成 A.ID=B.ID。单表等值过滤请移到对应来源表的备注，如 过滤：ACTIVE='1'")
+              '无法安全应用关联条件「%s」' % re.sub(r'\s*\n\s*', ' / ', ' ; '.join(rest))[:60],
+              "写成 A.ID=B.ID AND B.LANG='1'。单表过滤请移到对应来源表的备注，如 过滤：ACTIVE='1'")
 
     if sources:
         unknown = sorted(a for a in ref_aliases if a not in legal)
@@ -752,6 +761,7 @@ def normalize_on(fields, sources):
         if not on:
             continue
         conds, rest, changed = [], [], False
+        filters = []
         for seg in re.split(r'[\n;]|\s+AND\s+', on, flags=re.I):
             seg = seg.strip()
             if not seg:
@@ -776,7 +786,19 @@ def normalize_on(fields, sources):
             if ALIAS_COL_RE.match(sides[0]) and ALIAS_COL_RE.match(sides[1]):
                 conds.append('%s=%s' % (sides[0], sides[1]))
             else:
-                rest.append(seg)
+                m = _SOURCE_EQUALITY.fullmatch('='.join(sides))
+                if m and ALIAS_COL_RE.fullmatch(sides[0]) and norm(m[2]) != 'DT':
+                    filters.append((seg, m))
+                else:
+                    rest.append(seg)
+        if filters:
+            # 只下推到同一格关联键所指向的右表，不能把常量当成键或套到其他实例。
+            right = {c.split('=')[1].split('.')[0] for c in conds}
+            if len(right) == 1 and all(m[1] in right for _, m in filters):
+                f['_right_filters'] = tuple(sorted({_string_predicate(m) for _, m in filters}))
+                changed = True
+            else:
+                rest.extend(seg for seg, _ in filters)
         if not changed:
             if rest:
                 f['_on_rest'] = rest
@@ -785,8 +807,11 @@ def normalize_on(fields, sources):
         if rest:
             f['_on_rest'] = rest
             leftover.append((f['row'], f['tgt'], rest))
+        detail = f['on'] or '（无可换算条件）'
+        if f.get('_right_filters'):
+            detail += '，右表预过滤 ' + ' AND '.join(f['_right_filters'])
         fixed.append('第%d行 %s: 「%s」→「%s」' % (
-            f['row'], f['tgt'], re.sub(r'\s*\n\s*', ' / ', on)[:60], f['on'] or '（无可换算条件）'))
+            f['row'], f['tgt'], re.sub(r'\s*\n\s*', ' / ', on)[:60], detail))
     return fixed, leftover, unknown
 
 
@@ -821,7 +846,7 @@ def plan_joins(fields, sources, report):
     if main_alias is None:
         main_alias = sources[0]['alias'] if sources else 'A'
 
-    # 收集 (raw_alias, on_norm, side) 去重、保持字段出现顺序
+    # 收集 (raw_alias, (on_norm, filters), side) 去重、保持字段出现顺序
     #   side：原单位(main) / 借调(part)。同一张表在两个语义下各要一个 join，
     #   否则「借调职类名称」会复用「职类名称」的 join，静默取错值。
     #   一个单元格里的多个条件按「右侧是哪张表」分组，同表的合并成一条 ON ... AND ...
@@ -839,7 +864,9 @@ def plan_joins(fields, sources, report):
                 continue
             per.setdefault(ra, []).append('%s=%s' % (l, r))
         for ra, cs in per.items():
-            key = (ra, norm(' '.join(cs)), side)
+            # 条件值保留原始大小写和空格。同一组键按不同语言取数需要各自的关联实例。
+            key = (ra, (norm(' '.join(cs)), f.get('_right_filters', ())), side)
+            f.setdefault('_join_keys', {})[ra] = key
             if key not in seen:
                 seen[key] = cs
                 order.append(key)
@@ -856,7 +883,7 @@ def plan_joins(fields, sources, report):
         used[a] = used.get(a, 0) + 1
         real = '%s%d' % (a, used[a]) if cnt[a] > 1 else a
         inst[(a, onn, side)] = real
-        joins.append({'raw': a, 'alias': real, 'on': onn, 'key': (a, onn, side),
+        joins.append({'raw': a, 'alias': real, 'on': onn[0], 'filters': onn[1], 'key': (a, onn, side),
                       'side': side, 'conds': list(seen[(a, onn, side)]),
                       'on_text': ' AND '.join(seen[(a, onn, side)])})
 
@@ -890,14 +917,7 @@ def plan_joins(fields, sources, report):
         for raw, cands in by_raw.items():
             if len(cands) == 1 and cands[0]['alias'] == raw:
                 continue
-            # 优先取与当前 join 同 side 的实例，找不到就用第一个
-            pick = None
-            for c in cands:
-                if c['side'] == j['side']:
-                    pick = c
-                    break
-            if pick is None:
-                pick = cands[0]
+            pick = j if raw == j['raw'] else next((c for c in cands if c['side'] == j['side']), cands[0])
             txt = re.sub(r'\b%s\.' % re.escape(raw), pick['alias'] + '.', txt)
         j['on_text'] = txt
 
@@ -1056,11 +1076,12 @@ def _needs_dt(full_name):
     return not tbl.endswith('_di')
 
 
-def source_where(source, full_name, dt, alias=''):
+def source_where(source, full_name, dt, alias='', filters=()):
     """Hive 与膨胀检查共用同一组筛选条件。派生表和基线 CTE 不带外层别名。"""
     parts = ['dt = %s' % dt] if _needs_dt(full_name) else []
     if source.get('predicate'):
         parts.append(source['predicate'])
+    parts.extend(filters)
     prefix = alias + '.' if alias else ''
     return ' WHERE ' + ' AND '.join(prefix + p for p in parts) if parts else ''
 
@@ -1140,7 +1161,7 @@ def build_check_sql(fs, cfg):
             notes.append('join %s 的 ON 里取不到右表列（%s），已跳过 §1/§2'
                          % (j['alias'], j['on_text']))
             continue
-        usable.append((j, name, rk, source_where(sc, name, cfg.dt_lit)))
+        usable.append((j, name, rk, source_where(sc, name, cfg.dt_lit, filters=j['filters'])))
 
     # ---- §1 fanout / match_rate（默认档）
     if not cfg.quick and usable:
@@ -1284,7 +1305,7 @@ def load_fs(path, threshold=None, dt=None, quick=False, catalog='hive_catalog_hm
         except Exception as e:
             report['unresolved'].append('join 规划失败：%s' % e)
 
-    audit_filters(sources, ovw, fields, {main_alias, *(j['raw'] for j in joins)}, issues)
+    audit_filters(sources, ovw, fields, main_alias, joins, issues)
     passed, score = fs_gate(issues, threshold)
     return {
         'path': path,

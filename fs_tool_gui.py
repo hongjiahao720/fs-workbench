@@ -255,7 +255,7 @@ class ToolApp(W.QMainWindow):
             self.nav.append(nav)
             header.addWidget(nav)
         header.addStretch()
-        header.addWidget(label("0.3.0 R5.1",12,MUTED))
+        header.addWidget(label("0.4.0",12,MUTED))
         self.library = label("", 13)
         self.theme_button = button("", lambda: self.set_appearance(not theme.is_dark()), flat=True)
         self.theme_button.setIconSize(QSize(18,18))

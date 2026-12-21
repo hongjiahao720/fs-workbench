@@ -449,6 +449,11 @@ def _plain(flag):
 
 def _fix_sem(name, sem):
     """把英文名末段换成数据类型能证明的后缀（RAW(16) 只能是 gid）。"""
+    if name == "ins_dt":
+        return name
+    stem, _, level = name.rpartition("_")
+    if stem and re.fullmatch(r"lev[1-9]", level):
+        return _fix_sem(stem, sem) + "_" + level
     fam = {"gid": ("gid", "guid", "intgraid"), "unit": ("unit",),
            "date": ("date", "dt"), "tm": ("tm", "time")}[sem]
     parts = name.split("_")
@@ -537,13 +542,13 @@ def run(path, mode="new", ai_flag=False, *, preview=False):
                 elif x:
                     blk.append((_plain(x), "体检", "FLAG:" + x))
             if r["source"] in ("★待确认", "★需细分") and not blk:
-                blk.append(("这个中文名拆不出对应的英文段", r["source"], "NORULE"))
+                blk.append((r.get("hint") or "这个中文名拆不出对应的英文段", r["source"], "NORULE"))
             blk = FZ._dedupe(blk)
             # 只有「引擎提示」以外的都不要卡命名：体检类提示不影响英文名本身
             hard = [b for b in blk if b[1] != "体检"]
             if not hard and cand:
                 name, source = cand, r["source"]
-                if len(name) > 40:
+                if len(name) > 30:
                     segments = " / ".join("%s→%s" % (cn, en) for cn, en, _ in r.get("trace", []) if en)
 
         existing = f["fs_en"]
@@ -551,15 +556,15 @@ def run(path, mode="new", ai_flag=False, *, preview=False):
         if existing:
             if name and existing != name:
                 conflict.append("%s建议 %s" % (source, name))
-            if len(existing) > 40:
-                conflict.append("原名 %d 字符，超过 40 字符" % len(existing))
+            if len(existing) > 30:
+                conflict.append("原名 %d 字符，超过 30 字符" % len(existing))
             if not re.fullmatch(r"[a-z][a-z0-9_]*", existing):
                 conflict.append("原名格式需核对")
             source = "；".join(["保留原英文名"] + conflict)
             name, blk = existing, []
-        elif len(name) > 40:
+        elif len(name) > 30:
             long_name = name
-            blk.append(("候选 %s 共 %d 字符，请缩短至 40 字符以内，填入裁决英文名"
+            blk.append(("候选 %s 共 %d 字符，请缩短至 30 字符以内，填入裁决英文名"
                         % (name, len(name)), "长度超限", "LEN:" + std_cn))
             name, source = "", "★待确认"
 

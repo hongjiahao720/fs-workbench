@@ -109,12 +109,39 @@ class GateTests(unittest.TestCase):
                            ("E3", "过滤条件：B.X=2"), ("E3", "过滤：X=1 OR X=2"),
                            ("E4", "STATUS='1';DROP TABLE xx"), ("E7", "只取有效记录"),
                            ("E4", "dt='2026-01-01'"), ("E4", "A.FLAG=1"),
-                           ("I11", "WHERE FLAG='1'"), ("G11", "A.ID=B.ID AND B.LANG=1")]:
+                           ("I11", "WHERE FLAG='1'"), ("G11", "A.ID=B.ID AND B.LANG=1 OR B.LANG=2"),
+                           ("G11", "A.ID=B.ID AND A.LANG=1"), ("G11", "A.ID=B.ID AND C.LANG=1"),
+                           ("G11", "A.ID=B.ID AND B.dt=1"), ("G11", "B.LANG=1"),
+                           ("G11", "A.ID=B.ID AND B.X=B.Y AND B.LANG=1")]:
             with self.subTest(addr=addr, text=text):
                 original = self.sheet[addr].value
                 self.sheet[addr] = text
                 self.assertIn("第" + addr[1:] + "行", self.process(False, threshold=9999))
                 self.sheet[addr] = original
+
+    def test_join_filters(self):
+        self.sheet["E3"] = "ACTIVE=01"
+        self.sheet["E4"] = "VALID='Y'"
+        self.sheet["G11"] = "MAIN-ID=DETAIL-ID AND B.SPRAS=1 AND A.KEY2=B.KEY2"
+        self.sheet["H11"] = "对应：01-是|0-否"
+        c, h = self.process()
+        self.assertIn("A.dt = '${g_biz_date}' AND A.ACTIVE = '01'", h)
+        self.assertIn("WHERE dt = '${g_biz_date}' AND VALID = 'Y' AND SPRAS = '1') B ON A.ID=B.ID AND A.KEY2=B.KEY2", h)
+        self.assertEqual(c.count("VALID = 'Y' AND SPRAS = '1'"), 2)
+        self.assertIn("GROUP BY ID, KEY2", c)
+        self.assertIn("WHEN B.NAME = '01' THEN '是'", h)
+        self.assertIn("WHEN B.NAME = '0' THEN '否'", h)
+        self.assertNotIn("ELSE", h)
+
+    def test_join_instances(self):
+        self.sheet["D4"] = "ods_b_di"
+        self.sheet["G11"] = "A.ID=B.ID AND B.LANG='de'"
+        self.sheet.append([3, "另一个名称", "other_name", "", "DETAIL", "NAME", "B.LANG='DE' AND A.ID=B.ID"])
+        c, h = self.process()
+        for index, lang, target in [(1, "de", "customer_name"), (2, "DE", "other_name")]:
+            self.assertIn(f"WHERE LANG = '{lang}') B{index} ON A.ID=B{index}.ID", h)
+            self.assertEqual(c.count(f"WHERE LANG = '{lang}'"), 2)
+            self.assertRegex(h, rf"B{index}\.NAME\s+AS {target}\b")
 
     def test_concat(self):
         self.sheet["H11"] = "分隔拼接：'^',B.PART_A,B.PART_B"
